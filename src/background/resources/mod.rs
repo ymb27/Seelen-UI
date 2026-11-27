@@ -227,9 +227,10 @@ impl ResourceManager {
             ResourceKind::Theme => self
                 .themes
                 .retain_sync(|_, v| self.manual.contains_sync(&v.metadata.internal.path)),
-            ResourceKind::Plugin => self
-                .plugins
-                .retain_sync(|_, v| self.manual.contains_sync(&v.metadata.internal.path)),
+            ResourceKind::Plugin => self.unload_standalone_plugins(&[
+                SEELEN_COMMON.bundled_plugins_path(),
+                SEELEN_COMMON.user_plugins_path(),
+            ]),
             ResourceKind::Widget => self
                 .widgets
                 .retain_sync(|_, v| self.manual.contains_sync(&v.metadata.internal.path)),
@@ -243,6 +244,16 @@ impl ResourceManager {
                 // feature not implemented
             }
         }
+    }
+
+    fn unload_standalone_plugins(&self, directories: &[&Path]) {
+        self.plugins.retain_sync(|_, plugin| {
+            let path = &plugin.metadata.internal.path;
+            !directories
+                .iter()
+                .any(|directory| path.starts_with(directory))
+                || self.manual.contains_sync(path)
+        });
     }
 
     /// returns a flat list of paths to be loaded for this kind
@@ -384,3 +395,50 @@ impl ResourceManager {
 
 unsafe impl Send for ResourceManager {}
 unsafe impl Sync for ResourceManager {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_plugin_reload_keeps_widget_plugins_and_manual_plugins() {
+        let resources = ResourceManager::default();
+        let entries = [
+            ("@seelen/tb-system-tray", "static/widgets/system-tray", true),
+            ("@local/widget-plugin", "profile/widgets/example.yml", true),
+            ("@local/manual-plugin", "profile/plugins/manual.yml", true),
+            (
+                "@default/standalone",
+                "static/plugins/standalone.yml",
+                false,
+            ),
+            ("@local/standalone", "profile/plugins/standalone.yml", false),
+        ];
+        for (id, path, _) in entries {
+            let mut plugin = Plugin {
+                id: id.into(),
+                ..Default::default()
+            };
+            plugin.metadata.internal.path = path.into();
+            let _ = resources
+                .plugins
+                .upsert_sync(plugin.id.clone(), Arc::new(plugin));
+        }
+        let _ = resources
+            .manual
+            .insert_sync(PathBuf::from("profile/plugins/manual.yml"));
+
+        resources.unload_standalone_plugins(&[
+            Path::new("static/plugins"),
+            Path::new("profile/plugins"),
+        ]);
+
+        for (id, _, retained) in entries {
+            assert_eq!(
+                resources.plugins.contains_sync(&PluginId::from(id)),
+                retained,
+                "{id}"
+            );
+        }
+    }
+}

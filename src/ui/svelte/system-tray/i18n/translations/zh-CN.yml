@@ -1,0 +1,7 @@
+title: 系统托盘
+manage_pins: 管理固定图标
+show_hidden: 显示隐藏图标
+no_hidden_icons: 没有隐藏图标
+no_pinned_icons: 没有固定图标
+pin: 固定到任务栏
+unpin: 移回隐藏图标

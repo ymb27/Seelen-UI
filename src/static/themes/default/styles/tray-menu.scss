@@ -4,12 +4,26 @@
   flex-direction: column;
   gap: var(--spacing-xs);
 
+  .system-tray-empty {
+    grid-column: 1 / -1;
+    color: var(--slu-std-fg-muted-color);
+    padding: var(--spacing-xs);
+  }
+
+  .system-tray-view-toggle {
+    grid-column: 1 / -1;
+    align-self: flex-end;
+    justify-self: end;
+  }
+
   .system-tray-entry {
     display: flex;
     align-items: center;
     gap: var(--spacing-xs);
 
     .system-tray-item {
+      // Keep out-of-flow labels within the button. Hover hints use the tooltip widget.
+      contain: paint;
       flex: 1;
       min-width: 0;
       gap: var(--spacing-xs);

@@ -5,6 +5,7 @@
   import { createSortable } from "@dnd-kit/svelte/sortable";
   import { FileIcon } from "libs/ui/svelte/components/Icon";
   import Icon from "libs/ui/svelte/components/Icon/Icon.svelte";
+  import { t } from "libs/ui/svelte/utils/i18n";
 
   interface Props {
     item: SysTrayIcon;
@@ -59,10 +60,15 @@
   }
 </script>
 
-<li {@attach sortable.attach} class="system-tray-entry" data-dragging={sortable.isDragging}>
+<li
+  {@attach sortable.attach}
+  class="system-tray-entry"
+  data-dragging={sortable.isDragging}
+>
   <button
     class="system-tray-item"
     data-skin="transparent"
+    data-tooltip={item.tooltip || undefined}
     onclick={(e) => onClick(e, item.sessionId)}
     ondblclick={(e) => onDoubleClick(e, item.sessionId)}
     onauxclick={(e) => onClick(e, item.sessionId)}
@@ -99,6 +105,7 @@
             class="system-tray-item-icon"
             src={convertFileSrc(item.iconPath) + `?hash=${item.iconImageHash || "null"}`}
             alt=""
+            draggable="false"
           />
         {/if}
       {:else}
@@ -115,6 +122,8 @@
     data-skin="transparent"
     class="system-tray-item-pin"
     disabled={!item.registryKey}
+    title={$t(item.isPromoted ? "unpin" : "pin")}
+    aria-label={$t(item.isPromoted ? "unpin" : "pin")}
     onclick={() => setPinned(item.sessionId, !item.isPromoted)}
   >
     <Icon name={item.isPromoted ? "TbPinnedOff" : "TbPin"} />
