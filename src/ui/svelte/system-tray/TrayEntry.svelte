@@ -23,32 +23,10 @@
     },
   });
 
-  function onClick(event: MouseEvent, id: string) {
-    // prevent be triggered by double click
-    if (event.detail === 2) {
-      return;
-    }
-
-    let action = SystrayIconAction.LeftClick;
-
-    if (event.button === 1) {
-      action = SystrayIconAction.MiddleClick;
-    } else if (event.button === 2) {
-      action = SystrayIconAction.RightClick;
-    }
-
+  function sendAction(id: string, action: SystrayIconAction) {
     invoke(SeelenCommand.SendSystemTrayIconAction, {
       id,
       action,
-    });
-  }
-
-  function onDoubleClick(e: MouseEvent, id: string) {
-    e.preventDefault();
-    e.stopPropagation();
-    invoke(SeelenCommand.SendSystemTrayIconAction, {
-      id,
-      action: SystrayIconAction.LeftDoubleClick,
     });
   }
 
@@ -69,10 +47,25 @@
     class="system-tray-item"
     data-skin="transparent"
     data-tooltip={item.tooltip || undefined}
-    onclick={(e) => onClick(e, item.sessionId)}
-    ondblclick={(e) => onDoubleClick(e, item.sessionId)}
-    onauxclick={(e) => onClick(e, item.sessionId)}
-    oncontextmenu={(e) => onClick(e, item.sessionId)}
+    onclick={(e) => {
+      if (e.detail !== 2) {
+        sendAction(item.sessionId, SystrayIconAction.LeftClick);
+      }
+    }}
+    ondblclick={(e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      sendAction(item.sessionId, SystrayIconAction.LeftDoubleClick);
+    }}
+    onauxclick={(e) => {
+      if (e.button === 1) {
+        sendAction(item.sessionId, SystrayIconAction.MiddleClick);
+      }
+    }}
+    oncontextmenu={(e) => {
+      e.preventDefault();
+      sendAction(item.sessionId, SystrayIconAction.RightClick);
+    }}
     onmouseenter={() => {
       // invoke(SeelenCommand.SendSystemTrayIconAction, {
       //   id: item.sessionId,

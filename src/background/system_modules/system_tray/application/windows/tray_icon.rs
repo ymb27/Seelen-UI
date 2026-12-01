@@ -4,7 +4,10 @@ use std::{
     time::Duration,
 };
 
-use seelen_core::system_state::{SysTrayIcon, SystrayIconAction, WindowHandle};
+use seelen_core::{
+    Point,
+    system_state::{SysTrayIcon, SystrayIconAction, WindowHandle},
+};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::{
@@ -464,6 +467,11 @@ impl TrayState {
             return Ok(());
         }
 
+        let right_click_position = if matches!(action, SystrayIconAction::RightClick) {
+            Util::cursor_position().ok().map(|(x, y)| Point::new(x, y))
+        } else {
+            None
+        };
         let is_mouse_click = matches!(
             action,
             SystrayIconAction::LeftClick
@@ -475,9 +483,13 @@ impl TrayState {
         // click. Allow the notify icon to gain focus so that the menu can be
         // dismissed after clicking outside.
         if is_mouse_click {
-            let mut proc_id = u32::default();
-            unsafe { GetWindowThreadProcessId(HWND(window_handle as _), Some(&mut proc_id)) };
+            let (proc_id, thread) = WindowsApi::window_thread_process_id(HWND(window_handle as _));
             let _ = unsafe { AllowSetForegroundWindow(proc_id) };
+            self.popup_placement.on_click(
+                Window::from(window_handle),
+                thread,
+                right_click_position.clone(),
+            );
         }
 
         let wm_messages = match action {
@@ -495,7 +507,14 @@ impl TrayState {
         };
 
         for wm_message in wm_messages {
-            Self::notify_icon(window_handle, callback, uid, icon.version, wm_message)?;
+            Self::notify_icon(
+                window_handle,
+                callback,
+                uid,
+                icon.version,
+                wm_message,
+                right_click_position.as_ref(),
+            )?;
         }
 
         // Additional messages are sent for version 4 and above. Explorer sends
@@ -510,7 +529,14 @@ impl TrayState {
                 _ => return Ok(()),
             };
 
-            Self::notify_icon(window_handle, callback, uid, icon.version, v3_message)?;
+            Self::notify_icon(
+                window_handle,
+                callback,
+                uid,
+                icon.version,
+                v3_message,
+                right_click_position.as_ref(),
+            )?;
         }
 
         Ok(())
@@ -523,13 +549,17 @@ impl TrayState {
         uid: u32,
         version: Option<u32>,
         message: u32,
+        click_position: Option<&Point>,
     ) -> crate::Result<()> {
         // The wparam is the mouse position for version > 3 (with the low and
         // high word being the x and y-coordinates respectively), and the UID
         // for version <= 3.
         let wparam = if version.is_some_and(|version| version > 3) {
-            let cursor_pos = Util::cursor_position()?;
-            Util::pack_u32(cursor_pos.0 as u16, cursor_pos.1 as u16)
+            let (x, y) = match click_position {
+                Some(point) => (point.x, point.y),
+                None => Util::cursor_position()?,
+            };
+            Util::pack_u32(x as u16, y as u16)
         } else {
             uid
         };

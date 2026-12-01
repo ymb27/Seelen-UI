@@ -44,3 +44,26 @@ test("a promoted tray entry with a native image uses that image and its version"
     props: { path: icon.iconPath, version: icon.iconImageHash },
   });
 });
+
+test("right click sends one context-menu action when both right-button events fire", () => {
+  const button = renderIcon(qq);
+  const calls: unknown[] = [];
+  const commands = { SendSystemTrayIconAction: "send_system_tray_icon_action" };
+  const invoke = (command: string, args: unknown) => calls.push({ command, args });
+  const auxclick = compileFunction(button.onAuxClick, ["SeelenCommand", "invoke", "mouseButton"]);
+  const contextmenu = compileFunction(button.onContextMenu, ["SeelenCommand", "invoke"]);
+
+  auxclick(commands, invoke, 2);
+  contextmenu(commands, invoke);
+  assert.deepEqual(calls, [{
+    command: commands.SendSystemTrayIconAction,
+    args: { id: qq.sessionId, action: "RightClick" },
+  }]);
+
+  calls.length = 0;
+  auxclick(commands, invoke, 1);
+  assert.deepEqual(calls, [{
+    command: commands.SendSystemTrayIconAction,
+    args: { id: qq.sessionId, action: "MiddleClick" },
+  }]);
+});

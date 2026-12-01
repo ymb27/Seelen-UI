@@ -1,3 +1,4 @@
+mod popup;
 mod tray_hook_loader;
 mod tray_icon;
 mod util;
@@ -22,7 +23,7 @@ use crate::{
     windows_api::WindowsApi,
 };
 
-use self::tray_hook_loader::TrayHookLoader;
+use self::{popup::PopupPlacement, tray_hook_loader::TrayHookLoader};
 
 type EventCallback = Box<dyn Fn(SystemTrayEvent) + Send + Sync>;
 
@@ -40,6 +41,7 @@ impl SystemTraySystem for WindowsSystemTray {
                 icons: SyncHashMap::new(),
                 owners: SyncHashMap::new(),
                 pending: SyncHashMap::new(),
+                popup_placement: PopupPlacement::new(),
                 on_event: OnceLock::new(),
             }),
             _loader: None,
@@ -55,10 +57,12 @@ impl SystemTraySystem for WindowsSystemTray {
         // Explorer drops the icons of dead windows without notifying the
         // hook, so react to the owner window being destroyed instead.
         let state = self.state.clone();
-        HookManager::subscribe(move |(event, window)| {
-            if event == WindowEvent::Destroyed {
-                state.on_window_destroyed(window.handle());
+        HookManager::subscribe(move |(event, window)| match event {
+            WindowEvent::Destroyed => state.on_window_destroyed(window.handle()),
+            WindowEvent::Shown | WindowEvent::RectChanged => {
+                state.popup_placement.on_window_event(event, window);
             }
+            _ => {}
         });
 
         log::trace!("Creating system tray hook loader");
@@ -102,6 +106,7 @@ pub(super) struct TrayState {
     /// Icons reported by the hook whose registry entry wasn't written yet, by
     /// their session identity (see `session_identity`).
     pending: SyncHashMap<String, PendingIcon>,
+    popup_placement: PopupPlacement,
     on_event: OnceLock<EventCallback>,
 }
 

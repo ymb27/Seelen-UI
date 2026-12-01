@@ -37,7 +37,7 @@
   }}
   onauxclick={(e) => {
     if (onAuxClickExec) {
-      evalActionSanboxed(parentId, onAuxClickExec, {});
+      evalActionSanboxed(parentId, onAuxClickExec, { mouseButton: e.button });
     }
   }}
   oncontextmenu={(e) => {

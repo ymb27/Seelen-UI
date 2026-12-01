@@ -12,10 +12,12 @@ const items = trayIcons
         action: "LeftClick",
       })`;
 
-    const onAuxClick = `invoke(SeelenCommand.SendSystemTrayIconAction, {
-        id: "${icon.sessionId}",
-        action: "MiddleClick",
-      })`;
+    const onAuxClick = `if (mouseButton === 1) {
+        invoke(SeelenCommand.SendSystemTrayIconAction, {
+          id: "${icon.sessionId}",
+          action: "MiddleClick",
+        });
+      }`;
 
     const onContextMenu = `invoke(SeelenCommand.SendSystemTrayIconAction, {
         id: "${icon.sessionId}",
