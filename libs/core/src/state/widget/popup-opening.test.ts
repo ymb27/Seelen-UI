@@ -1,6 +1,5 @@
-/// <reference lib="deno.ns" />
-
-import { assert, assertEquals } from "@std/assert";
+import { deepStrictEqual as assertEquals, ok as assert } from "node:assert/strict";
+import { test } from "node:test";
 import { Alignment, type Widget as WidgetDefinition, WidgetPreset } from "@seelen-ui/types";
 
 const callbacks: Array<(event: { payload: unknown }) => void> = [];
@@ -90,7 +89,7 @@ const channel = {
 };
 (globalThis as unknown as Record<symbol, unknown>)[Symbol.for("@seelen-ui/lib/events-channel")] = channel;
 
-Deno.test("changed popup content is sized and fading before the native window is shown", async () => {
+test("changed popup content is sized and fading before the native window is shown", async () => {
   globalThis.ResizeObserver = class {
     observe(): void {}
     unobserve(): void {}

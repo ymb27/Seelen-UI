@@ -1,10 +1,9 @@
-/// <reference lib="deno.ns" />
-
+import { deepStrictEqual as assertEquals } from "node:assert/strict";
+import { test } from "node:test";
 import { Alignment } from "@seelen-ui/types";
-import { assertEquals } from "@std/assert";
 import { adjustPositionByPlacement } from "./positioning.ts";
 
-Deno.test("an aligned popup stays on its anchor monitor near a shared edge", () => {
+test("an aligned popup stays on its anchor monitor near a shared edge", () => {
   const monitors = [
     { rect: { left: 0, top: 0, right: 1920, bottom: 1080 }, isPrimary: true },
     { rect: { left: 1920, top: 0, right: 3840, bottom: 1080 }, isPrimary: false },

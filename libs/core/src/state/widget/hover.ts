@@ -20,9 +20,12 @@ export class HoverDismissal {
   constructor(
     private readonly popupRect: () => Rect,
     private readonly hide: () => Promise<void>,
-    private readonly mouse = {
-      position: () => invoke(SeelenCommand.GetMousePosition),
-      listen: (onMove: (x: number, y: number) => void) =>
+    private readonly mouse: {
+      position: () => Promise<[number, number]>;
+      listen: (onMove: (x: number, y: number) => void) => Promise<UnSubscriber>;
+    } = {
+      position: (): Promise<[number, number]> => invoke(SeelenCommand.GetMousePosition),
+      listen: (onMove: (x: number, y: number) => void): Promise<UnSubscriber> =>
         subscribe(SeelenEvent.GlobalMouseMove, ({ payload: [x, y] }) => onMove(x, y)),
     },
   ) {

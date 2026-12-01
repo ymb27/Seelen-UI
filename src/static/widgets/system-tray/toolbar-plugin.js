@@ -12,6 +12,11 @@ const items = trayIcons
         action: "LeftClick",
       })`;
 
+    const onDoubleClick = `invoke(SeelenCommand.SendSystemTrayIconAction, {
+        id: "${icon.sessionId}",
+        action: "LeftDoubleClick",
+      })`;
+
     const onAuxClick = `if (mouseButton === 1) {
         invoke(SeelenCommand.SendSystemTrayIconAction, {
           id: "${icon.sessionId}",
@@ -27,10 +32,16 @@ const items = trayIcons
     return Button({
       tooltip: icon.tooltip,
       onClick,
+      onDoubleClick,
       onAuxClick,
       onContextMenu,
       content: icon.iconPath
-        ? Image({ path: icon.iconPath, version: icon.iconImageHash })
+        ? Image({
+          path: icon.iconPath,
+          version: icon.iconImageHash,
+          // single color glyphs drawn for the taskbar theme, tinted by the theme instead
+          isMask: icon.isGlyph,
+        })
         : AppIcon({ path: icon.executablePath || undefined }),
     });
   });

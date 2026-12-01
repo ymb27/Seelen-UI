@@ -58,6 +58,7 @@
       sendAction(item.sessionId, SystrayIconAction.LeftDoubleClick);
     }}
     onauxclick={(e) => {
+      // `auxclick` is also fired for the right button, already handled by `oncontextmenu`
       if (e.button === 1) {
         sendAction(item.sessionId, SystrayIconAction.MiddleClick);
       }
@@ -107,14 +108,14 @@
     </div>
 
     <span class="system-tray-item-label">
-      {item.tooltip || item.guid || `${item.windowHandle?.split("_")[0]}::${item.uid}`}
+      {item.tooltip || item.guid || `${item.windowHandle}::${item.uid}`}
     </span>
   </button>
 
   <button
     data-skin="transparent"
     class="system-tray-item-pin"
-    disabled={!item.registryKey}
+    disabled={!item.key}
     title={$t(item.isPromoted ? "unpin" : "pin")}
     aria-label={$t(item.isPromoted ? "unpin" : "pin")}
     onclick={() => setPinned(item.sessionId, !item.isPromoted)}

@@ -17,6 +17,7 @@ const qq = {
   executablePath: "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
   iconPath: null,
   iconImageHash: null,
+  isGlyph: false,
 };
 
 function renderIcon(icon: Pick<SysTrayIcon, keyof typeof qq>) {
@@ -38,10 +39,10 @@ test("a promoted tray entry without an image uses its application icon and stays
 });
 
 test("a promoted tray entry with a native image uses that image and its version", () => {
-  const icon = { ...qq, iconPath: "C:\\Temp\\30528_3.png", iconImageHash: "new-version" };
+  const icon = { ...qq, iconPath: "C:\\Temp\\30528_3.png", iconImageHash: "new-version", isGlyph: true };
   assert.deepEqual(renderIcon(icon).content, {
     kind: "Image",
-    props: { path: icon.iconPath, version: icon.iconImageHash },
+    props: { path: icon.iconPath, version: icon.iconImageHash, isMask: true },
   });
 });
 
