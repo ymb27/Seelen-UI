@@ -1,5 +1,5 @@
-import { Widget } from "@seelen-ui/lib";
-import type { PhysicalMonitor } from "@seelen-ui/lib/types";
+import { invoke, SeelenCommand, Widget } from "@seelen-ui/lib";
+import { type PhysicalMonitor, ZOrder } from "@seelen-ui/lib/types";
 import { globalState } from "./mod.svelte";
 import { StartDisplayMode } from "../constants";
 
@@ -73,6 +73,10 @@ export async function onTriggered(cursorPosition?: { x: number; y: number } | nu
   globalState.view = globalState.defaultView;
   globalState.version++; // trigger reactive updates
 
+  if (monitorToShow) {
+    await placeCenteredToMonitor(monitorToShow);
+  }
   await Widget.self.show();
+  await invoke(SeelenCommand.SetSelfZOrder, { zOrder: ZOrder.TopMost }).catch(() => {});
   await Widget.self.focus();
 }

@@ -74,7 +74,12 @@ pub enum WindowChange {
         rect: Option<Rect>,
         monitor: MonitorId,
     },
-    Foreground,
+    Foreground {
+        is_zoomed: bool,
+        is_fullscreen: bool,
+        rect: Option<Rect>,
+        monitor: MonitorId,
+    },
     Minimized {
         minimized: bool,
     },

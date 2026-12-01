@@ -138,14 +138,30 @@ impl UserAppsManager {
                 rect,
                 monitor,
             } => {
+                if data.is_zoomed == is_zoomed
+                    && data.is_fullscreen == is_fullscreen
+                    && data.rect == rect
+                    && data.monitor == monitor
+                {
+                    return false;
+                }
                 data.is_zoomed = is_zoomed;
                 data.is_fullscreen = is_fullscreen;
                 data.rect = rect;
                 data.monitor = monitor;
             }
-            WindowChange::Foreground => {
+            WindowChange::Foreground {
+                is_zoomed,
+                is_fullscreen,
+                rect,
+                monitor,
+            } => {
                 data.last_foreground_at = now_millis();
                 data.attention = WindowAttention::None;
+                data.is_zoomed = is_zoomed;
+                data.is_fullscreen = is_fullscreen;
+                data.rect = rect;
+                data.monitor = monitor;
             }
             WindowChange::Minimized { minimized } => {
                 data.is_iconic = minimized;

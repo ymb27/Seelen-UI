@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { AppOrFileWegItem } from "../../types.ts";
+  import { dockState } from "../../state/items.svelte.ts";
   import { settingsState } from "../../state/settings.svelte.ts";
   import { windowsState } from "../../state/windows.svelte.ts";
   import UserApplicationItem from "./UserApplicationItem.svelte";
@@ -11,7 +12,7 @@
 
   let { item, isOverlay = false }: Props = $props();
 
-  const windows = $derived(windowsState.windowsFor(item));
+  const windows = $derived(windowsState.windowsFor(item, dockState.appItems));
   const settings = $derived(settingsState.value as any);
   const showAsSeparatedItems = $derived(settings?.splitWindows);
 </script>

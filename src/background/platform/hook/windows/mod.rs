@@ -135,6 +135,7 @@ fn legacy_process_event(event: WindowEvent, origin: Window) {
             event,
             WindowEvent::Foregrounded
                 | WindowEvent::ForegroundRectChanged
+                | WindowEvent::RectChanged
                 | WindowEvent::TitleChanged
                 | WindowEvent::MoveSizeStarted
                 | WindowEvent::MoveSizeEnded

@@ -211,6 +211,120 @@ impl WegItems {
         self.left = Self::sanitize_items(&mut dict, std::mem::take(&mut self.left));
         self.center = Self::sanitize_items(&mut dict, std::mem::take(&mut self.center));
         self.right = Self::sanitize_items(&mut dict, std::mem::take(&mut self.right));
+        self.deduplicate_apps();
+    }
+
+    /// Merges duplicate `AppOrFile` items across all sections (e.g. a `umid: None` item and a
+    /// `umid: Some(...)` item for the same executable) while keeping distinct UMIDs (PWAs / browser
+    /// profiles) separate.
+    fn deduplicate_apps(&mut self) {
+        let mut seen: Vec<WegItemData> = Vec::new();
+        let mut positions: Vec<(usize, usize)> = Vec::new();
+
+        let mut sections = [
+            std::mem::take(&mut self.left),
+            std::mem::take(&mut self.center),
+            std::mem::take(&mut self.right),
+        ];
+
+        for sec_idx in 0..sections.len() {
+            let original = std::mem::take(&mut sections[sec_idx]);
+            for item in original {
+                match item {
+                    WegItem::AppOrFile(data) => {
+                        if let Some(dup_idx) = seen.iter().position(|e| is_same_app_item(e, &data))
+                        {
+                            merge_app_item(&mut seen[dup_idx], data);
+                            let (prev_sec, prev_pos) = positions[dup_idx];
+                            if let Some(WegItem::AppOrFile(slot)) =
+                                sections[prev_sec].get_mut(prev_pos)
+                            {
+                                *slot = seen[dup_idx].clone();
+                            }
+                        } else {
+                            let pos = sections[sec_idx].len();
+                            seen.push(data.clone());
+                            positions.push((sec_idx, pos));
+                            sections[sec_idx].push(WegItem::AppOrFile(data));
+                        }
+                    }
+                    other => sections[sec_idx].push(other),
+                }
+            }
+        }
+
+        let [left, center, right] = sections;
+        self.left = left;
+        self.center = center;
+        self.right = right;
+    }
+}
+
+fn normalize_app_path(path: &str) -> String {
+    path.trim().replace('/', "\\").to_lowercase()
+}
+
+fn item_executable_path(item: &WegItemData) -> String {
+    item.relaunch
+        .as_ref()
+        .map(|r| normalize_app_path(&r.command))
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| normalize_app_path(&item.path.to_string_lossy()))
+}
+
+fn has_conflicting_relaunch_args(a: &WegItemData, b: &WegItemData) -> bool {
+    let args_a = a
+        .relaunch
+        .as_ref()
+        .and_then(|r| r.args.as_ref())
+        .map(|args| args.to_string().trim().to_lowercase())
+        .unwrap_or_default();
+    let args_b = b
+        .relaunch
+        .as_ref()
+        .and_then(|r| r.args.as_ref())
+        .map(|args| args.to_string().trim().to_lowercase())
+        .unwrap_or_default();
+    !args_a.is_empty() && !args_b.is_empty() && args_a != args_b
+}
+
+fn is_same_app_item(a: &WegItemData, b: &WegItemData) -> bool {
+    let umid_a = a.umid.as_deref().filter(|u| !u.is_empty());
+    let umid_b = b.umid.as_deref().filter(|u| !u.is_empty());
+    if let (Some(ua), Some(ub)) = (umid_a, umid_b) {
+        return ua == ub;
+    }
+
+    let path_a = item_executable_path(a);
+    let path_b = item_executable_path(b);
+    !path_a.is_empty() && path_a == path_b && !has_conflicting_relaunch_args(a, b)
+}
+
+fn merge_app_item(existing: &mut WegItemData, duplicate: WegItemData) {
+    let was_pinned = existing.pinned;
+    existing.pinned = existing.pinned || duplicate.pinned;
+    existing.prevent_pinning = existing.prevent_pinning && duplicate.prevent_pinning;
+
+    let existing_has_umid = existing.umid.as_deref().is_some_and(|u| !u.is_empty());
+    let dup_has_umid = duplicate.umid.as_deref().is_some_and(|u| !u.is_empty());
+
+    if !existing_has_umid && dup_has_umid {
+        let keep_shortcut_path = was_pinned
+            && existing
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+        existing.umid = duplicate.umid;
+        if !was_pinned && !duplicate.display_name.is_empty() {
+            existing.display_name = duplicate.display_name;
+        }
+        if !keep_shortcut_path && !duplicate.path.as_os_str().is_empty() {
+            existing.path = duplicate.path;
+        }
+    }
+
+    if existing.relaunch.is_none() {
+        existing.relaunch = duplicate.relaunch;
     }
 }
 
@@ -250,4 +364,68 @@ pub struct OldWegItemData {
     /// This intention is to prevent pinned state change, when this is neccesary
     #[serde(skip_deserializing)]
     pub pin_disabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_item(display_name: &str, umid: Option<&str>, path: &str, pinned: bool) -> WegItem {
+        WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: display_name.into(),
+            umid: umid.map(str::to_string),
+            path: path.into(),
+            pinned,
+            prevent_pinning: false,
+            relaunch: None,
+        })
+    }
+
+    #[test]
+    fn deduplicates_same_exe_with_and_without_umid() {
+        let exe = r"C:\Program Files (x86)\Battle.net\Battle.net.exe";
+        let mut items = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![
+                app_item("Battle․net", None, exe, false),
+                app_item(
+                    "Battle.net",
+                    Some("BlizzardEntertainment.Battlenet.beta"),
+                    exe,
+                    false,
+                ),
+            ],
+            right: vec![],
+        };
+
+        items.deduplicate_apps();
+        assert_eq!(items.center.len(), 1);
+        let WegItem::AppOrFile(merged) = &items.center[0] else {
+            panic!("expected AppOrFile");
+        };
+        assert_eq!(
+            merged.umid.as_deref(),
+            Some("BlizzardEntertainment.Battlenet.beta")
+        );
+        assert_eq!(merged.display_name, "Battle.net");
+    }
+
+    #[test]
+    fn preserves_distinct_umids_sharing_executable() {
+        let exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let mut items = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![
+                app_item("Edge", Some("MSEdge"), exe, true),
+                app_item("YouTube", Some("MSEdge._crx_yt"), exe, true),
+            ],
+            right: vec![],
+        };
+
+        items.deduplicate_apps();
+        assert_eq!(items.center.len(), 2);
+    }
 }

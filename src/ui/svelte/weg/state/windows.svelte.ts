@@ -5,6 +5,7 @@ import {
   type UserAppWindowColors,
   WegTemporalItemsVisibility,
 } from "@seelen-ui/lib/types";
+import { isMonitorFullscreen, isStartMenuFocused } from "libs/ui/svelte/utils/shellBarVisibility.ts";
 import { settingsState } from "./settings.svelte.ts";
 import { debounce } from "lodash";
 import type { AppOrFileWegItem } from "../types.ts";
@@ -45,6 +46,12 @@ const _topInteractableWindow = $derived(
     .find((w) => w.monitor === widget.decoded.monitorId && !w.isIconic),
 );
 
+const _focusedIsAppsMenu = $derived(isStartMenuFocused(focused.value, widgetStatuses.value));
+
+const _isMonitorFullscreen = $derived(
+  isMonitorFullscreen(_topInteractableWindow, focused.value, widget.decoded.monitorId),
+);
+
 const _currentMonitorMaximizedColors = $derived.by((): UserAppWindowColors | null => {
   const monitorId = widget.decoded.monitorId;
   const maximized = interactables.value
@@ -80,16 +87,24 @@ class WindowsState {
     return _dockWindows;
   }
 
-  windowsFor(item: AppOrFileWegItem) {
-    return _dockWindowsIndex.get(item);
+  windowsFor(item: AppOrFileWegItem, allAppItems?: readonly AppOrFileWegItem[]) {
+    return _dockWindowsIndex.get(item, allAppItems);
   }
 
-  allWindowsFor(item: AppOrFileWegItem) {
-    return _allWindowsIndex.get(item);
+  allWindowsFor(item: AppOrFileWegItem, allAppItems?: readonly AppOrFileWegItem[]) {
+    return _allWindowsIndex.get(item, allAppItems);
   }
 
   get topInteractableWindow() {
     return _topInteractableWindow;
+  }
+
+  get focusedIsAppsMenu() {
+    return _focusedIsAppsMenu;
+  }
+
+  get isMonitorFullscreen() {
+    return _isMonitorFullscreen;
   }
 
   get delayedFocused(): FocusedApp | null {

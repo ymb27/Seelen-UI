@@ -3,10 +3,10 @@ import type { PluginId, WegItem, WegItems } from "@seelen-ui/lib/types";
 import { debounce } from "lodash";
 import { emit, listen } from "@tauri-apps/api/event";
 import type { AppOrFileWegItem, SeparatorWegItem } from "../types.ts";
-import { interactables, windowsState } from "./windows.svelte.ts";
+import { deduplicateAppItems, isSameAppOrFile, reconcileDockItems } from "./dockItems.ts";
+import { interactables } from "./windows.svelte.ts";
 import { plugins, wegItems } from "./getters.svelte.ts";
 import { isHorizontalDock } from "./settings.svelte.ts";
-import { stableUUID } from "libs/ui/utils.ts";
 
 interface OptimisticDockState {
   isReorderDisabled: boolean;
@@ -40,19 +40,25 @@ function getStateFromStored(state: WegItems): OptimisticDockState {
       return true;
     });
 
+  const combined: WegItem[] = [
+    ...sanitize(state.left),
+    HARDCODED_SEPARATOR_LEFT,
+    ...sanitize(state.center),
+    HARDCODED_SEPARATOR_RIGHT,
+    ...sanitize(state.right),
+  ];
+
   return {
     isReorderDisabled: state.isReorderDisabled,
-    items: [
-      ...sanitize(state.left),
-      HARDCODED_SEPARATOR_LEFT,
-      ...sanitize(state.center),
-      HARDCODED_SEPARATOR_RIGHT,
-      ...sanitize(state.right),
-    ],
+    items: deduplicateAppItems(combined).items,
   };
 }
 
 let _dockState = $state(getStateFromStored(wegItems.value));
+
+const _appItems = $derived(
+  _dockState.items.filter((item): item is AppOrFileWegItem => item.type === "AppOrFile"),
+);
 
 export const dockState = {
   get isReorderDisabled() {
@@ -60,6 +66,9 @@ export const dockState = {
   },
   get items() {
     return _dockState.items;
+  },
+  get appItems() {
+    return _appItems;
   },
   get state() {
     return _dockState;
@@ -118,15 +127,6 @@ listen<SyncPayload>("hidden::sync-dock-items", ({ payload }) => {
 const emitSyncEvent = debounce((state: OptimisticDockState) => {
   emit<SyncPayload>("hidden::sync-dock-items", { source: CLIENT_ID, state });
 }, 300);
-
-/** Same umid, or same path when neither has one (paths are case insensitive on Windows). */
-function isSameAppOrFile(a: AppOrFileWegItem, b: AppOrFileWegItem): boolean {
-  if (a.umid && b.umid) {
-    return a.umid === b.umid;
-  }
-  const path = a.path.toLowerCase();
-  return path !== "" && path === b.path.toLowerCase();
-}
 
 export function listToGroups(items: WegItem[], includeSeparator = false) {
   let idx1 = items.findIndex((i) => typeof i !== "string" && i.id === HARDCODED_SEPARATOR_LEFT.id);
@@ -277,59 +277,16 @@ $effect.root(() => {
 
 $effect.root(() => {
   $effect(() => {
-    const windows = interactables.value;
-    const state = _dockState;
-
-    const appOrFileItems = state.items.filter(
-      (item): item is AppOrFileWegItem => item.type === "AppOrFile",
+    const nextItems = reconcileDockItems(
+      _dockState.items,
+      interactables.value,
+      HARDCODED_SEPARATOR_RIGHT.id,
     );
+    if (!nextItems) return;
 
-    const itemsToRemove = new Set(
-      appOrFileItems
-        .filter((item) => !item.pinned && windowsState.allWindowsFor(item).length === 0)
-        .map((item) => item.id),
-    );
-
-    const remainingItems = appOrFileItems.filter((item) => !itemsToRemove.has(item.id));
-    const coveredWindows = new Set(
-      remainingItems.flatMap((item) => windowsState.allWindowsFor(item).map((window) => window.id)),
-    );
-    const uncoveredWindows = windows.filter(
-      (window) => !coveredWindows.has(window.id),
-    );
-
-    const seen = new Set<string>();
-    const newItems: AppOrFileWegItem[] = [];
-
-    for (const w of uncoveredWindows) {
-      const key = w.umid ?? w.process.path?.toString();
-      if (!key) continue;
-      if (seen.has(key)) continue;
-      seen.add(key);
-
-      newItems.push({
-        id: stableUUID(key),
-        type: "AppOrFile",
-        displayName: w.appName,
-        umid: w.umid ?? null,
-        path: w.process.path?.toString() ?? "",
-        pinned: false,
-        preventPinning: w.preventPinning,
-        relaunch: w.relaunch ?? null,
-      });
-    }
-
-    if (itemsToRemove.size === 0 && newItems.length === 0) return;
-
-    const filteredItems = state.items.filter((item) => !itemsToRemove.has(item.id));
-    const separatorRightIdx = filteredItems.findIndex((i) => i.id === HARDCODED_SEPARATOR_RIGHT.id);
     _dockState = {
-      ...state,
-      items: [
-        ...filteredItems.slice(0, separatorRightIdx),
-        ...newItems,
-        ...filteredItems.slice(separatorRightIdx),
-      ],
+      ..._dockState,
+      items: nextItems,
     };
   });
 });

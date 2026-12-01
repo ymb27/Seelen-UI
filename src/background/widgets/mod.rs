@@ -85,16 +85,17 @@ fn trigger_widget_inner(
     }
 
     match &mut payload.desired_position {
-        None => payload.desired_position = Some(cursor::position()?),
+        None => payload.desired_position = cursor::position().ok(),
         // `i32::MIN` marks an axis as unset, so it falls back to the cursor position on
         // that axis while keeping the caller-provided value on the other.
         Some(pos) if pos.x == i32::MIN || pos.y == i32::MIN => {
-            let cursor = cursor::position()?;
-            if pos.x == i32::MIN {
-                pos.x = cursor.x;
-            }
-            if pos.y == i32::MIN {
-                pos.y = cursor.y;
+            if let Ok(cursor) = cursor::position() {
+                if pos.x == i32::MIN {
+                    pos.x = cursor.x;
+                }
+                if pos.y == i32::MIN {
+                    pos.y = cursor.y;
+                }
             }
         }
         Some(_) => {}

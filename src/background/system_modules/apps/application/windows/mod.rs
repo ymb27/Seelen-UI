@@ -176,6 +176,11 @@ impl KnownWindows {
             let window = Window::from(hwnd);
             if !window.is_interactable_and_not_hidden() {
                 self.drop_window(&window, on_event);
+            } else {
+                on_event(AppsSysEvent::Changed {
+                    hwnd,
+                    change: placement_change(&window),
+                });
             }
         }
         for window in Window::enumerate().unwrap_or_default() {
@@ -186,6 +191,11 @@ impl KnownWindows {
     }
 
     fn on_window_event(&self, event: WindowEvent, window: Window, on_event: &EventCallback) {
+        let window = if event == WindowEvent::Foregrounded {
+            Window::get_foregrounded() // sometimes this event is emitted with the wrong origin
+        } else {
+            window
+        };
         let mut is_interactable = self.contains(&window);
 
         match event {
@@ -255,15 +265,27 @@ fn window_change(event: WindowEvent, window: &Window) -> Option<WindowChange> {
                 prevent_pinning: prevent_pinning.unwrap_or(false),
             })
         }
-        WindowEvent::RectChanged => Some(WindowChange::Placement {
+        WindowEvent::RectChanged
+        | WindowEvent::StateChanged
+        | WindowEvent::Shown
+        | WindowEvent::Uncloaked => Some(placement_change(window)),
+        WindowEvent::Foregrounded => Some(WindowChange::Foreground {
             is_zoomed: window.is_maximized(),
             is_fullscreen: window.is_fullscreen(),
             rect: window.inner_rect().ok(),
             monitor: window.monitor().stable_id().unwrap_or_default(),
         }),
-        WindowEvent::Foregrounded => Some(WindowChange::Foreground),
         WindowEvent::Minimized => Some(WindowChange::Minimized { minimized: true }),
         WindowEvent::Unminimized => Some(WindowChange::Minimized { minimized: false }),
         _ => None,
+    }
+}
+
+fn placement_change(window: &Window) -> WindowChange {
+    WindowChange::Placement {
+        is_zoomed: window.is_maximized(),
+        is_fullscreen: window.is_fullscreen(),
+        rect: window.inner_rect().ok(),
+        monitor: window.monitor().stable_id().unwrap_or_default(),
     }
 }

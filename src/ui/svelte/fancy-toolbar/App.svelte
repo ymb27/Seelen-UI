@@ -1,34 +1,33 @@
 <script lang="ts">
-  import { Widget } from "@seelen-ui/lib";
-  import { onMount } from "svelte";
+  import { invoke, SeelenCommand, Widget } from "@seelen-ui/lib";
+  import { ZOrder } from "@seelen-ui/lib/types";
+  import { onDestroy, onMount } from "svelte";
   import { debounce } from "lodash";
+  import { shouldShowShellBar } from "libs/ui/svelte/utils/shellBarVisibility.ts";
   import Toolbar from "./components/Toolbar.svelte";
-  import { focused, widgetStatuses, windowsState } from "./state/windows.svelte.ts";
+  import { windowsState } from "./state/windows.svelte.ts";
   import { settingsState } from "./state/settings.svelte.ts";
 
-  const startMenuExes = ["SearchHost.exe", "StartMenuExperienceHost.exe"];
-
-  const topWindowIsFullscreen = $derived(windowsState.topInteractableWindow?.isFullscreen);
-
-  const focusedIsAppsMenu = $derived(
-    startMenuExes.some((program) => (focused.value?.exe || "").endsWith(program)) ||
-      widgetStatuses.value.some(
-        (w) => w.widgetId === "@seelen/apps-menu" && w.webviewWindowId === focused.value?.id,
-      ),
+  const showWidget = $derived(
+    shouldShowShellBar(windowsState.isMonitorFullscreen, windowsState.focusedIsAppsMenu),
   );
-
-  const showWidget = $derived(!topWindowIsFullscreen || focusedIsAppsMenu);
-  const setWidgetVisibility = debounce((value: boolean) => {
+  const setWidgetVisibility = debounce(async (value: boolean) => {
     if (value) {
-      Widget.self.show();
+      await Widget.self.show();
+      if (Widget.self.visible) {
+        await invoke(SeelenCommand.SetSelfZOrder, { zOrder: ZOrder.TopMost }).catch(() => {});
+      }
     } else {
-      Widget.self.hide();
+      await Widget.self.hide();
     }
   }, 100);
 
   $effect(() => {
     if (settingsState.isReady) {
       setWidgetVisibility(showWidget);
+      if (showWidget && windowsState.focusedIsAppsMenu) {
+        setWidgetVisibility.flush();
+      }
     }
   });
 
@@ -36,6 +35,10 @@
     Widget.self.ready({ show: false }).then(() => {
       settingsState.isReady = true;
     });
+  });
+
+  onDestroy(() => {
+    setWidgetVisibility.cancel();
   });
 </script>
 

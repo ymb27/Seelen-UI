@@ -101,8 +101,9 @@ use windows::{
                 IShellFolderViewDual, IShellItem2, IShellLinkW, IShellWindows,
                 IVirtualDesktopManager, KF_FLAG_DEFAULT,
                 PropertiesSystem::{GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreForWindow},
-                SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetKnownFolderItem,
-                SHGetKnownFolderPath, SHLoadIndirectString, SID_STopLevelBrowser,
+                QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHCreateItemFromParsingName,
+                SHELLEXECUTEINFOW, SHGetKnownFolderItem, SHGetKnownFolderPath,
+                SHLoadIndirectString, SHQueryUserNotificationState, SID_STopLevelBrowser,
                 SIGDN_NORMALDISPLAY, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
                 ShellExecuteExW, ShellLink, ShellWindows, VirtualDesktopManager,
             },
@@ -115,7 +116,7 @@ use windows::{
                 SHOW_WINDOW_CMD, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
                 SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SendNotifyMessageW, SetWindowPos,
                 ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-                WM_SETTINGCHANGE, WS_SIZEBOX, WS_THICKFRAME,
+                WM_SETTINGCHANGE, WS_CAPTION, WS_SIZEBOX, WS_THICKFRAME,
             },
         },
     },
@@ -286,20 +287,58 @@ impl WindowsApi {
     }
 
     pub fn is_fullscreen(hwnd: HWND) -> Result<bool> {
+        let is_foreground = hwnd == Self::get_foreground_window();
+        let (is_d3d_fullscreen, is_shell_fullscreen_busy) = if is_foreground {
+            match unsafe { SHQueryUserNotificationState() } {
+                Ok(state) => (state == QUNS_RUNNING_D3D_FULL_SCREEN, state == QUNS_BUSY),
+                Err(_) => (false, false),
+            }
+        } else {
+            (false, false)
+        };
+
+        if is_foreground && is_d3d_fullscreen {
+            return Ok(true);
+        }
+
         let styles = WindowsApi::get_styles(hwnd);
-        if styles.contains(WS_THICKFRAME) {
+        let has_thickframe = styles.contains(WS_THICKFRAME);
+        let has_caption = styles.contains(WS_CAPTION);
+        let is_zoomed = Self::is_zoomed(hwnd);
+
+        // Fast path: non-fullscreen framed windows don't need monitor/rect queries.
+        if has_thickframe
+            && !(is_foreground && is_shell_fullscreen_busy && (!has_caption || !is_zoomed))
+        {
             return Ok(false);
         }
 
-        let rc_monitor = WindowsApi::monitor_rect(WindowsApi::monitor_from_window(hwnd))?;
-        let window_rect = WindowsApi::get_inner_window_rect(hwnd)?;
-        // Allow 1px tolerance: Electron/Chromium apps adjust their rect by 1px on focus loss
-        // (borderless-maximized mode), which would otherwise break fullscreen detection.
-        const TOLERANCE: i32 = 1;
-        Ok(window_rect.left <= rc_monitor.left + TOLERANCE
-            && window_rect.top <= rc_monitor.top + TOLERANCE
-            && window_rect.right >= rc_monitor.right - TOLERANCE
-            && window_rect.bottom >= rc_monitor.bottom - TOLERANCE)
+        let monitor_rect = WindowsApi::monitor_rect(WindowsApi::monitor_from_window(hwnd))?;
+        let window_rect = if has_thickframe {
+            Self::get_extended_frame_rect(hwnd)?
+        } else {
+            Self::get_inner_window_rect(hwnd)?
+        };
+
+        Ok(FullscreenCheck {
+            is_foreground,
+            is_d3d_fullscreen,
+            is_shell_fullscreen_busy,
+            has_thickframe,
+            has_caption,
+            is_zoomed,
+            window_rect,
+            monitor_rect,
+        }
+        .is_fullscreen())
+    }
+
+    fn get_extended_frame_rect(hwnd: HWND) -> Result<RECT> {
+        let mut rect = RECT::default();
+        if Self::dwm_get_window_attribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut rect).is_err() {
+            rect = Self::get_outer_window_rect(hwnd)?;
+        }
+        Ok(rect)
     }
 
     /// Whether the window carries a (non-null) prop with this name.
@@ -1386,5 +1425,187 @@ impl WindowsApi {
 
         unsafe { ShellExecuteExW(&mut info)? };
         Ok(())
+    }
+}
+
+/// Pure fullscreen decision extracted from Win32 queries so it can be unit tested.
+struct FullscreenCheck {
+    is_foreground: bool,
+    is_d3d_fullscreen: bool,
+    is_shell_fullscreen_busy: bool,
+    has_thickframe: bool,
+    has_caption: bool,
+    is_zoomed: bool,
+    window_rect: RECT,
+    monitor_rect: RECT,
+}
+
+impl FullscreenCheck {
+    fn is_fullscreen(&self) -> bool {
+        if self.is_foreground && self.is_d3d_fullscreen {
+            return true;
+        }
+
+        // Allow 1px tolerance: Electron/Chromium apps adjust their rect by 1px on focus loss
+        // (borderless-maximized mode), which would otherwise break fullscreen detection.
+        const TOLERANCE: i32 = 1;
+        let covers_monitor = self.window_rect.left <= self.monitor_rect.left + TOLERANCE
+            && self.window_rect.top <= self.monitor_rect.top + TOLERANCE
+            && self.window_rect.right >= self.monitor_rect.right - TOLERANCE
+            && self.window_rect.bottom >= self.monitor_rect.bottom - TOLERANCE;
+
+        if !covers_monitor {
+            return false;
+        }
+
+        if !self.has_thickframe {
+            return true;
+        }
+
+        // Some games (OpenGL/Vulkan/Unity/Unreal/borderless) keep WS_THICKFRAME even in fullscreen;
+        // only accept them when Windows itself reports a fullscreen app (QUNS_BUSY) and the window
+        // is not a regular maximized window with a title bar.
+        self.is_foreground
+            && self.is_shell_fullscreen_busy
+            && (!self.has_caption || !self.is_zoomed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MONITOR: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+
+    fn check(window_rect: RECT) -> FullscreenCheck {
+        FullscreenCheck {
+            is_foreground: true,
+            is_d3d_fullscreen: false,
+            is_shell_fullscreen_busy: false,
+            has_thickframe: false,
+            has_caption: false,
+            is_zoomed: false,
+            window_rect,
+            monitor_rect: MONITOR,
+        }
+    }
+
+    #[test]
+    fn borderless_fullscreen_window_is_detected() {
+        assert!(check(MONITOR).is_fullscreen());
+        // 1px tolerance for Chromium/Electron focus loss
+        let shrunk = RECT {
+            left: 1,
+            top: 1,
+            right: 1919,
+            bottom: 1079,
+        };
+        assert!(
+            FullscreenCheck {
+                is_foreground: false,
+                ..check(shrunk)
+            }
+            .is_fullscreen()
+        );
+    }
+
+    #[test]
+    fn exclusive_d3d_fullscreen_game_is_detected_even_with_thickframe_and_scaled_rect() {
+        let lower_res = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        assert!(
+            FullscreenCheck {
+                is_d3d_fullscreen: true,
+                has_thickframe: true,
+                has_caption: true,
+                ..check(lower_res)
+            }
+            .is_fullscreen()
+        );
+        // Background window on another monitor must not inherit foreground D3D fullscreen state
+        assert!(
+            !FullscreenCheck {
+                is_foreground: false,
+                is_d3d_fullscreen: true,
+                has_thickframe: true,
+                has_caption: true,
+                ..check(lower_res)
+            }
+            .is_fullscreen()
+        );
+    }
+
+    #[test]
+    fn thickframe_game_detected_when_shell_reports_busy_and_not_normal_maximized() {
+        // Borderless/Vulkan/OpenGL game keeping WS_THICKFRAME (unzoomed)
+        assert!(
+            FullscreenCheck {
+                is_shell_fullscreen_busy: true,
+                has_thickframe: true,
+                has_caption: true,
+                is_zoomed: false,
+                ..check(MONITOR)
+            }
+            .is_fullscreen()
+        );
+        // Framed game stripped caption
+        assert!(
+            FullscreenCheck {
+                is_shell_fullscreen_busy: true,
+                has_thickframe: true,
+                has_caption: false,
+                is_zoomed: true,
+                ..check(MONITOR)
+            }
+            .is_fullscreen()
+        );
+        // Normal maximized window with caption must NOT be treated as fullscreen even if QUNS_BUSY
+        assert!(
+            !FullscreenCheck {
+                is_shell_fullscreen_busy: true,
+                has_thickframe: true,
+                has_caption: true,
+                is_zoomed: true,
+                ..check(MONITOR)
+            }
+            .is_fullscreen()
+        );
+        // Normal tiled window filling monitor without QUNS_BUSY must NOT be treated as fullscreen
+        assert!(
+            !FullscreenCheck {
+                is_shell_fullscreen_busy: false,
+                has_thickframe: true,
+                has_caption: true,
+                is_zoomed: false,
+                ..check(MONITOR)
+            }
+            .is_fullscreen()
+        );
+    }
+
+    #[test]
+    fn windowed_app_not_covering_monitor_is_not_fullscreen() {
+        let partial = RECT {
+            left: 0,
+            top: 32,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(
+            !FullscreenCheck {
+                is_shell_fullscreen_busy: true,
+                ..check(partial)
+            }
+            .is_fullscreen()
+        );
     }
 }

@@ -1,5 +1,6 @@
 import { Widget } from "@seelen-ui/lib";
 import { FancyToolbarSide, type UserAppWindowColors } from "@seelen-ui/lib/types";
+import { isMonitorFullscreen, isStartMenuFocused } from "libs/ui/svelte/utils/shellBarVisibility.ts";
 import { settingsState } from "./settings.svelte.ts";
 import { focused, interactables, widgetStatuses, windowsColors } from "./getters.svelte.ts";
 
@@ -11,6 +12,12 @@ const _topInteractableWindow = $derived(
   interactables.value
     .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)
     .find((w) => w.monitor === widget.decoded.monitorId && !w.isIconic),
+);
+
+const _focusedIsAppsMenu = $derived(isStartMenuFocused(focused.value, widgetStatuses.value));
+
+const _isMonitorFullscreen = $derived(
+  isMonitorFullscreen(_topInteractableWindow, focused.value, widget.decoded.monitorId),
 );
 
 const _thereIsMaximizedOnBg = $derived(
@@ -52,6 +59,14 @@ const _currentMonitorMaximizedColors = $derived.by((): UserAppWindowColors | nul
 class WindowsState {
   get topInteractableWindow() {
     return _topInteractableWindow;
+  }
+
+  get focusedIsAppsMenu() {
+    return _focusedIsAppsMenu;
+  }
+
+  get isMonitorFullscreen() {
+    return _isMonitorFullscreen;
   }
 
   get thereIsMaximizedOnBg() {

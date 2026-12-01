@@ -35,7 +35,7 @@
     if (item.pinned && showPinned) {
       return true;
     }
-    return windowsState.windowsFor(item).length > 0;
+    return windowsState.windowsFor(item, dockState.appItems).length > 0;
   }
 
   // splits the flat items array (left..., left-separator, center..., right-separator, ...right)
