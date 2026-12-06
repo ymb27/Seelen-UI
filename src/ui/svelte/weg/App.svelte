@@ -5,6 +5,7 @@
   import { debounce } from "lodash";
   import { shouldShowShellBar } from "libs/ui/svelte/utils/shellBarVisibility.ts";
   import Dock from "./components/Dock.svelte";
+  import { clearDockPreviewHold } from "./state/hidden.svelte.ts";
   import { windowsState } from "./state/windows.svelte.ts";
   import { settingsState } from "./state/settings.svelte.ts";
 
@@ -23,6 +24,9 @@
   }, 100);
 
   $effect(() => {
+    if (!showWidget) {
+      clearDockPreviewHold();
+    }
     if (settingsState.isReady) {
       setWidgetVisibility(showWidget);
       if (showWidget && windowsState.focusedIsAppsMenu) {

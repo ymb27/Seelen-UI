@@ -1,8 +1,10 @@
 import { invoke, SeelenCommand, SeelenEvent, Settings, subscribe, Widget } from "@seelen-ui/lib";
 import type { UserAppWindow } from "@seelen-ui/lib/types";
+import { emit } from "@tauri-apps/api/event";
 import { lazyRune } from "libs/ui/svelte/utils";
 import { locale } from "./i18n/index.ts";
 import { PreviewSnapshots } from "libs/ui/svelte/utils/PreviewSnapshots.svelte.ts";
+import { DOCK_PREVIEW_HOLD_EVENT, type DockPreviewHoldPayload } from "../weg/state/dockVisibility.ts";
 
 const settings = lazyRune(() => Settings.getAsync());
 Settings.onChange((s) => (settings.value = s));
@@ -22,17 +24,49 @@ let fallbackEnabled = $state(false);
 let hwnds = $state<string[]>([]);
 // Bumped on every trigger: the popup may be re-triggered for another dock item while visible.
 let triggerCount = $state(0);
+let activeSourceLabel: string | null = null;
+let activePreviewSession = 0;
+
+function emitPreviewHold(sourceLabel: string, session: number, active: boolean): void {
+  void emit<DockPreviewHoldPayload>(DOCK_PREVIEW_HOLD_EVENT, {
+    sourceLabel,
+    session,
+    active,
+  }).catch(() => {});
+}
+
+function releaseActivePreviewHold(): void {
+  if (!activeSourceLabel) return;
+  const label = activeSourceLabel;
+  const session = activePreviewSession;
+  activeSourceLabel = null;
+  emitPreviewHold(label, session, false);
+}
 
 Widget.self.onTrigger(({ customArgs }) => {
   hwnds = (customArgs?.hwnds as string[]) ?? [];
   previews.stop();
   fallbackEnabled = false;
   triggerCount++;
+
+  const sourceLabel = typeof customArgs?.sourceLabel === "string" ? customArgs.sourceLabel : null;
+  const session = typeof customArgs?.previewSession === "number" ? customArgs.previewSession : 0;
+  if (sourceLabel) {
+    activeSourceLabel = sourceLabel;
+    activePreviewSession = session;
+    emitPreviewHold(sourceLabel, session, true);
+  } else {
+    releaseActivePreviewHold();
+  }
 });
 Widget.self.onVisibilityChange((visible) => {
   if (visible && fallbackEnabled) previews.start(new Set(hwnds));
-  if (!visible) previews.stop();
+  if (!visible) {
+    previews.stop();
+    releaseActivePreviewHold();
+  }
 });
+globalThis.addEventListener("pagehide", releaseActivePreviewHold);
 
 await Promise.all([interactables.init(), settings.init(), performanceMode.init()]);
 

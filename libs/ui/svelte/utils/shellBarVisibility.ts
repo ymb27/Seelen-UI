@@ -1,4 +1,5 @@
-import type { FocusedApp, UserAppWindow, WidgetDebugInfo } from "@seelen-ui/lib/types";
+import type { FocusedApp, Rect, UserAppWindow, VirtualDesktops, WidgetDebugInfo } from "@seelen-ui/lib/types";
+import { windowsOnActiveWorkspaces } from "./workspaceFilter.ts";
 
 const START_MENU_EXES = new Set([
   "searchhost.exe",
@@ -6,6 +7,20 @@ const START_MENU_EXES = new Set([
   "searchapp.exe",
   "searchui.exe",
 ]);
+
+const DESKTOP_CLASSES = new Set(["Progman", "WorkerW"]);
+const NULL_WINDOW_ID = "0_0_0";
+
+export function isPositiveRect(rect: Rect | null | undefined): rect is Rect {
+  return Boolean(rect && rect.right > rect.left && rect.bottom > rect.top);
+}
+
+export function rectsOverlap(a: Rect | null | undefined, b: Rect | null | undefined): boolean {
+  if (!isPositiveRect(a) || !isPositiveRect(b)) {
+    return false;
+  }
+  return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+}
 
 /**
  * Returns true when either the native Windows Start Menu / Search or Seelen's `@seelen/apps-menu`
@@ -30,6 +45,113 @@ export function isStartMenuFocused(
       Boolean(w.webviewWindowId) &&
       (w.webviewWindowId === focused.id || w.webviewWindowId === focused.ownerId),
   );
+}
+
+/**
+ * Returns true when focus is absent or on the Windows desktop host (`Progman` / `WorkerW`) rather
+ * than a user application window.
+ */
+export function isDesktopOrEmptyFocus(
+  focused: Pick<FocusedApp, "id" | "class"> | null | undefined,
+): boolean {
+  if (!focused || !focused.id || focused.id === NULL_WINDOW_ID) {
+    return true;
+  }
+  return Boolean(focused.class && DESKTOP_CLASSES.has(focused.class));
+}
+
+/**
+ * Returns non-minimized interactable windows on `monitorId` belonging to the monitor's active
+ * workspace (plus pinned and not-yet-assigned windows via `windowsOnActiveWorkspaces`).
+ */
+export function selectMonitorActiveWindows<
+  W extends Pick<UserAppWindow, "id" | "monitor" | "isIconic">,
+>(
+  interactables: readonly W[],
+  virtualDesktops: VirtualDesktops,
+  monitorId: string | null | undefined,
+): W[] {
+  if (!monitorId) {
+    return [];
+  }
+  return windowsOnActiveWorkspaces([...interactables], virtualDesktops).filter(
+    (w) => w.monitor === monitorId && !w.isIconic,
+  );
+}
+
+export interface ShellBarOverlapInput {
+  barRect: Rect;
+  monitorId: string | null | undefined;
+  focused:
+    | Pick<FocusedApp, "id" | "ownerId" | "exe" | "class" | "monitor" | "rect">
+    | null
+    | undefined;
+  interactables: readonly Pick<UserAppWindow, "id" | "monitor" | "isIconic" | "rect">[];
+  virtualDesktops: VirtualDesktops;
+  widgetStatuses: readonly Pick<WidgetDebugInfo, "widgetId" | "webviewWindowId">[];
+  selfWindowId?: string | null;
+}
+
+/**
+ * Determines whether a shell bar (Dock or Toolbar) on `monitorId` is overlapped by an active window.
+ *
+ * - Keeps the bar visible when focus is on the desktop, Start Menu / Search, or this bar (and its
+ *   owned menus).
+ * - Handles owned modal dialogs (`ownerId` tracked in `interactables`) and untracked non-shell
+ *   foreground windows (e.g. elevated apps) without falsely dropping overlap.
+ * - Filters tracked candidates to the active workspace on this monitor.
+ */
+export function isShellBarOverlapped(input: ShellBarOverlapInput): boolean {
+  const {
+    barRect,
+    monitorId,
+    focused,
+    interactables,
+    virtualDesktops,
+    widgetStatuses,
+    selfWindowId,
+  } = input;
+
+  if (!isPositiveRect(barRect) || !monitorId || !focused) {
+    return false;
+  }
+
+  if (isStartMenuFocused(focused, widgetStatuses)) {
+    return false;
+  }
+
+  if (selfWindowId && (focused.id === selfWindowId || focused.ownerId === selfWindowId)) {
+    return false;
+  }
+
+  const focusedTracked = interactables.some(
+    (w) =>
+      w.id === focused.id ||
+      (Boolean(focused.ownerId) && focused.ownerId !== NULL_WINDOW_ID && w.id === focused.ownerId),
+  );
+
+  if (!focusedTracked && isDesktopOrEmptyFocus(focused)) {
+    return false;
+  }
+
+  const activeMonitorWindows = selectMonitorActiveWindows(interactables, virtualDesktops, monitorId);
+  if (activeMonitorWindows.some((w) => rectsOverlap(barRect, w.rect))) {
+    return true;
+  }
+
+  // Also check the focused window's own rect on this monitor (covers owned modals and untracked
+  // non-shell windows such as elevated apps). Skip Seelen's own widgets so a popup on one bar
+  // doesn't look like an overlapping user window.
+  const focusedIsSeelenWidget = widgetStatuses.some(
+    (w) =>
+      Boolean(w.webviewWindowId) &&
+      (w.webviewWindowId === focused.id || w.webviewWindowId === focused.ownerId),
+  );
+  if (!focusedIsSeelenWidget && focused.monitor === monitorId && rectsOverlap(barRect, focused.rect)) {
+    return true;
+  }
+
+  return false;
 }
 
 /**

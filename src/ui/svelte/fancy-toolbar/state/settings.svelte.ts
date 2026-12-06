@@ -127,17 +127,24 @@ $effect.root(() => {
   $effect(() => {
     if (isTouchPrimary.value) return;
 
+    const abortController = new AbortController();
     let unlisten: (() => void) | null = null;
-    declareDocumentAsLayeredHitbox({
+    void declareDocumentAsLayeredHitbox({
       getPhysicalRect: () => {
         const r = widgetRect;
         return { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top };
       },
+      signal: abortController.signal,
     }).then((unlistenFn) => {
+      if (abortController.signal.aborted) {
+        unlistenFn();
+        return;
+      }
       unlisten = unlistenFn;
     });
 
     return () => {
+      abortController.abort();
       unlisten?.();
     };
   });

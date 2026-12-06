@@ -51,6 +51,7 @@ export const windowsColors = lazyRune<Record<string, UserAppWindowColors>>(
 subscribe(SeelenEvent.UserAppWindowsColorsChanged, windowsColors.setByPayload);
 
 export const focused = lazyRune(() => invoke(SeelenCommand.GetFocusedApp));
+subscribe(SeelenEvent.GlobalFocusChanged, focused.setByPayload);
 
 export const widgetStatuses = lazyRune(() => invoke(SeelenCommand.DebugGetWidgetsStatuses));
 subscribe(SeelenEvent.WidgetDebugInfoChanged, widgetStatuses.setByPayload);

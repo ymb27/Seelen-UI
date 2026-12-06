@@ -1,17 +1,25 @@
 import { Widget } from "@seelen-ui/lib";
 import { FancyToolbarSide, type UserAppWindowColors } from "@seelen-ui/lib/types";
-import { isMonitorFullscreen, isStartMenuFocused } from "libs/ui/svelte/utils/shellBarVisibility.ts";
+import {
+  isMonitorFullscreen,
+  isShellBarOverlapped,
+  isStartMenuFocused,
+  selectMonitorActiveWindows,
+} from "libs/ui/svelte/utils/shellBarVisibility.ts";
 import { settingsState } from "./settings.svelte.ts";
-import { focused, interactables, widgetStatuses, windowsColors } from "./getters.svelte.ts";
+import { focused, interactables, virtualDesktops, widgetStatuses, windowsColors } from "./getters.svelte.ts";
 
 export { focused, interactables, widgetStatuses, windowsColors };
 
 const widget = Widget.getCurrent();
 
+const _activeMonitorWindows = $derived(
+  selectMonitorActiveWindows(interactables.value, virtualDesktops.value, widget.decoded.monitorId),
+);
+
 const _topInteractableWindow = $derived(
-  interactables.value
-    .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)
-    .find((w) => w.monitor === widget.decoded.monitorId && !w.isIconic),
+  _activeMonitorWindows
+    .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)[0],
 );
 
 const _focusedIsAppsMenu = $derived(isStartMenuFocused(focused.value, widgetStatuses.value));
@@ -21,37 +29,25 @@ const _isMonitorFullscreen = $derived(
 );
 
 const _thereIsMaximizedOnBg = $derived(
-  interactables.value.some(
-    (w) => !w.isIconic && w.isZoomed && w.monitor === widget.decoded.monitorId,
-  ),
+  _activeMonitorWindows.some((w) => w.isZoomed),
 );
 
-const _isTbOverlapped = $derived.by(() => {
-  // If foreground is not in interactable windows, return false directly, this handled start menu or desktop focus cases.
-  const foreground = focused.value;
-  if (!interactables.value.some((w) => w.id === foreground.id)) {
-    return false;
-  }
-
-  // Check if any interactable window overlaps with the hitbox
-  const a = settingsState.widgetRect;
-  for (const app of interactables.value) {
-    if (app.monitor !== widget.decoded.monitorId || app.isIconic || !app.rect) continue;
-    const b = app.rect;
-
-    if (!(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom)) {
-      return true;
-    }
-  }
-
-  return false;
-});
+const _isTbOverlapped = $derived(
+  isShellBarOverlapped({
+    barRect: settingsState.widgetRect,
+    monitorId: widget.decoded.monitorId,
+    focused: focused.value,
+    interactables: interactables.value,
+    virtualDesktops: virtualDesktops.value,
+    widgetStatuses: widgetStatuses.value,
+    selfWindowId: Widget.self.windowId,
+  }),
+);
 
 const _currentMonitorMaximizedColors = $derived.by((): UserAppWindowColors | null => {
-  const monitorId = widget.decoded.monitorId;
-  const maximized = interactables.value
+  const maximized = _activeMonitorWindows
     .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)
-    .find((w) => !w.isIconic && w.isZoomed && w.monitor === monitorId);
+    .find((w) => w.isZoomed);
   if (!maximized) return null;
   return windowsColors.value[maximized.id] ?? null;
 });

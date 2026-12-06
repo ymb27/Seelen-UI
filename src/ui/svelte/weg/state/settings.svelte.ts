@@ -2,7 +2,6 @@ import { invoke, RuntimeStyleSheet, SeelenCommand, Widget } from "@seelen-ui/lib
 import { Alignment, FancyToolbarSide, HideMode, SeelenWegSide } from "@seelen-ui/lib/types";
 import { isTouchPrimary } from "libs/ui/svelte/utils";
 import { locale } from "../i18n/index.ts";
-import { declareDocumentAsLayeredHitbox } from "libs/ui/react/utils/layered.ts";
 import { systemState } from "./system.svelte.ts";
 import { settings as _settings } from "./getters.svelte.ts";
 import { dateState } from "libs/ui/svelte/runes/date.svelte.ts";
@@ -215,23 +214,5 @@ $effect.root(() => {
     sheet.addVariable("--config-item-size", `${size}px`);
     sheet.addVariable("--config-space-between-items", `${spaceBetweenItems}px`);
     sheet.applyToDocument();
-  });
-
-  $effect(() => {
-    if (isTouchPrimary.value) return;
-
-    let unlisten: (() => void) | null = null;
-    declareDocumentAsLayeredHitbox({
-      getPhysicalRect: () => {
-        const r = widgetRect.webviewRect;
-        return { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top };
-      },
-    }).then((unlistenFn) => {
-      unlisten = unlistenFn;
-    });
-
-    return () => {
-      unlisten?.();
-    };
   });
 });

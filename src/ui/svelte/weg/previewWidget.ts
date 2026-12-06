@@ -90,6 +90,8 @@ export async function triggerPreviewWidget(
       anchorRect: viewRect,
       customArgs: {
         hwnds: windows.map((w) => w.id),
+        sourceLabel: Widget.self.window.label,
+        previewSession: request,
       },
     },
   });

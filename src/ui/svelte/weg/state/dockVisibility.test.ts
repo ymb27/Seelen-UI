@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { HideMode, WegAttentionReveal, WindowAttention } from "@seelen-ui/lib/types";
+import { computeDockAutohide, DockPreviewHoldTracker, isDockRevealedByAttention } from "./dockVisibility.ts";
+
+test("isDockRevealedByAttention covers full reveal policy x attention state matrix", () => {
+  const none = [{ attention: WindowAttention.None }];
+  const flashing = [{ attention: WindowAttention.Flashing }];
+  const highlighted = [{ attention: WindowAttention.Highlighted }];
+
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.Never, none), false);
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.Never, flashing), false);
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.Never, highlighted), false);
+
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.WhileFlashing, none), false);
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.WhileFlashing, flashing), true);
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.WhileFlashing, highlighted), false);
+
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.UntilActivated, none), false);
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.UntilActivated, flashing), true);
+  assert.equal(isDockRevealedByAttention(WegAttentionReveal.UntilActivated, highlighted), true);
+});
+
+test("computeDockAutohide keeps visible dock open on pointer hover but never wakes a hidden dock via hover", () => {
+  const base = {
+    hideMode: HideMode.OnOverlap,
+    isTouchPrimary: false,
+    isDockOverlapped: true,
+    isSelfFocused: false,
+    isMouseOverEdge: false,
+    isPointerOverDock: true,
+    isDraggingItem: false,
+    focusedIsAppsMenu: false,
+    isPreviewHeld: false,
+    isRevealedByAttention: false,
+  };
+
+  // Visible dock with pointer over .taskbar stays open
+  assert.deepEqual(computeDockAutohide({ ...base, currentlyHidden: false }), {
+    hidden: false,
+    flush: false,
+  });
+
+  // Hidden dock does not wake merely because pointer flag was stale; requires edge reveal
+  assert.deepEqual(computeDockAutohide({ ...base, currentlyHidden: true }), {
+    hidden: true,
+    flush: false,
+  });
+
+  // Moving to the screen edge wakes a hidden dock
+  assert.deepEqual(computeDockAutohide({ ...base, currentlyHidden: true, isMouseOverEdge: true }), {
+    hidden: false,
+    flush: false,
+  });
+});
+
+test("computeDockAutohide honors preview hold, attention, Start Menu, drag, touch, and HideMode.Never", () => {
+  const hiddenBase = {
+    hideMode: HideMode.Always,
+    isTouchPrimary: false,
+    isDockOverlapped: true,
+    isSelfFocused: false,
+    isMouseOverEdge: false,
+    isPointerOverDock: false,
+    isDraggingItem: false,
+    focusedIsAppsMenu: false,
+    isPreviewHeld: false,
+    isRevealedByAttention: false,
+    currentlyHidden: false,
+  };
+
+  assert.deepEqual(computeDockAutohide(hiddenBase), { hidden: true, flush: false });
+  assert.deepEqual(computeDockAutohide({ ...hiddenBase, isPreviewHeld: true }), {
+    hidden: false,
+    flush: false,
+  });
+  assert.deepEqual(computeDockAutohide({ ...hiddenBase, isRevealedByAttention: true }), {
+    hidden: false,
+    flush: false,
+  });
+  assert.deepEqual(computeDockAutohide({ ...hiddenBase, isDraggingItem: true }), {
+    hidden: false,
+    flush: true,
+  });
+  assert.deepEqual(computeDockAutohide({ ...hiddenBase, focusedIsAppsMenu: true }), {
+    hidden: false,
+    flush: true,
+  });
+  assert.deepEqual(computeDockAutohide({ ...hiddenBase, isTouchPrimary: true }), {
+    hidden: false,
+    flush: true,
+  });
+  assert.deepEqual(computeDockAutohide({ ...hiddenBase, hideMode: HideMode.Never }), {
+    hidden: false,
+    flush: true,
+  });
+});
+
+test("DockPreviewHoldTracker transfers ownership across docks and ignores stale releases", () => {
+  const tracker = new DockPreviewHoldTracker();
+  const dockA = "weg-mon-a";
+  const dockB = "weg-mon-b";
+
+  tracker.apply({ sourceLabel: dockA, session: 1, active: true });
+  assert.equal(tracker.isHeldBy(dockA), true);
+  assert.equal(tracker.isHeldBy(dockB), false);
+
+  // Re-trigger on dock B transfers ownership immediately even without a hide event from dock A
+  tracker.apply({ sourceLabel: dockB, session: 1, active: true });
+  assert.equal(tracker.isHeldBy(dockA), false);
+  assert.equal(tracker.isHeldBy(dockB), true);
+
+  // Late release from dock A must not clear dock B's hold
+  tracker.apply({ sourceLabel: dockA, session: 1, active: false });
+  assert.equal(tracker.isHeldBy(dockB), true);
+
+  // Newer session on dock B followed by stale release from session 1 must keep dock B held
+  tracker.apply({ sourceLabel: dockB, session: 2, active: true });
+  tracker.apply({ sourceLabel: dockB, session: 1, active: false });
+  assert.equal(tracker.isHeldBy(dockB), true);
+
+  // Matching release clears dock B
+  tracker.apply({ sourceLabel: dockB, session: 2, active: false });
+  assert.equal(tracker.isHeldBy(dockB), false);
+
+  // clearFor clears only the matching dock
+  tracker.apply({ sourceLabel: dockA, session: 2, active: true });
+  tracker.clearFor(dockB);
+  assert.equal(tracker.isHeldBy(dockA), true);
+  tracker.clearFor(dockA);
+  assert.equal(tracker.isHeldBy(dockA), false);
+});

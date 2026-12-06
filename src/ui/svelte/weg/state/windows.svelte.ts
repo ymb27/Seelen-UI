@@ -1,17 +1,15 @@
 import { SeelenEvent, subscribe, Widget } from "@seelen-ui/lib";
 import { type FocusedApp, SeelenWegSide, type UserAppWindowColors } from "@seelen-ui/lib/types";
-import { isMonitorFullscreen, isStartMenuFocused } from "libs/ui/svelte/utils/shellBarVisibility.ts";
+import {
+  isMonitorFullscreen,
+  isShellBarOverlapped,
+  isStartMenuFocused,
+  selectMonitorActiveWindows,
+} from "libs/ui/svelte/utils/shellBarVisibility.ts";
 import { settingsState } from "./settings.svelte.ts";
 import { debounce } from "lodash";
 import type { AppOrFileWegItem } from "../types.ts";
-import {
-  focused,
-  interactables,
-  selfWinId,
-  virtualDesktops,
-  widgetStatuses,
-  windowsColors,
-} from "./getters.svelte.ts";
+import { focused, interactables, selfWinId, virtualDesktops, widgetStatuses, windowsColors } from "./getters.svelte.ts";
 import { AppWindowsIndex } from "./appWindowsIndex.ts";
 import { selectDockWindows } from "./dockWindows.ts";
 
@@ -19,13 +17,12 @@ export { focused, interactables, widgetStatuses, windowsColors };
 
 const widget = Widget.getCurrent();
 
-let _delayedFocused = $state<FocusedApp | null>(null);
+let _delayedFocused = $state<FocusedApp | null>(focused.value);
 const setDelayedFocused = debounce((v: FocusedApp) => {
   _delayedFocused = v;
 }, 200);
 
 subscribe(SeelenEvent.GlobalFocusChanged, (e) => {
-  focused.value = e.payload;
   setDelayedFocused(e.payload);
   if (e.payload.id !== selfWinId.value) {
     setDelayedFocused.flush();
@@ -45,10 +42,18 @@ const _dockWindows = $derived(
 const _allWindowsIndex = $derived(new AppWindowsIndex(interactables.value));
 const _dockWindowsIndex = $derived(new AppWindowsIndex(_dockWindows));
 
+const _activeMonitorWindows = $derived(
+  selectMonitorActiveWindows(interactables.value, virtualDesktops.value, widget.decoded.monitorId),
+);
+
 const _topInteractableWindow = $derived(
-  interactables.value
-    .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)
-    .find((w) => w.monitor === widget.decoded.monitorId && !w.isIconic),
+  _activeMonitorWindows
+    .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)[0],
+);
+
+const _isThisWebviewFocused = $derived(
+  Boolean(selfWinId.value) &&
+    (focused.value?.id === selfWinId.value || focused.value?.ownerId === selfWinId.value),
 );
 
 const _focusedIsAppsMenu = $derived(isStartMenuFocused(focused.value, widgetStatuses.value));
@@ -58,34 +63,24 @@ const _isMonitorFullscreen = $derived(
 );
 
 const _currentMonitorMaximizedColors = $derived.by((): UserAppWindowColors | null => {
-  const monitorId = widget.decoded.monitorId;
-  const maximized = interactables.value
+  const maximized = _activeMonitorWindows
     .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)
-    .find((w) => !w.isIconic && w.isZoomed && w.monitor === monitorId);
+    .find((w) => w.isZoomed);
   if (!maximized) return null;
   return windowsColors.value[maximized.id] ?? null;
 });
 
-const _isDockOverlapped = $derived.by(() => {
-  // If foreground is not in interactable windows, return false directly, this handled start menu or desktop focus cases.
-  const foreground = focused.value;
-  if (!interactables.value.some((w) => w.id === foreground.id)) {
-    return false;
-  }
-
-  // Check if any interactable window overlaps with the hitbox
-  const a = settingsState.widgetRect.hitboxRect;
-  for (const app of interactables.value) {
-    if (app.monitor !== widget.decoded.monitorId || app.isIconic || !app.rect) continue;
-    const b = app.rect;
-
-    if (!(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom)) {
-      return true;
-    }
-  }
-
-  return false;
-});
+const _isDockOverlapped = $derived(
+  isShellBarOverlapped({
+    barRect: settingsState.widgetRect.hitboxRect,
+    monitorId: widget.decoded.monitorId,
+    focused: focused.value,
+    interactables: interactables.value,
+    virtualDesktops: virtualDesktops.value,
+    widgetStatuses: widgetStatuses.value,
+    selfWindowId: selfWinId.value,
+  }),
+);
 
 class WindowsState {
   get dockWindows() {
@@ -106,6 +101,10 @@ class WindowsState {
 
   get focusedIsAppsMenu() {
     return _focusedIsAppsMenu;
+  }
+
+  get isThisWebviewFocused() {
+    return _isThisWebviewFocused;
   }
 
   get isMonitorFullscreen() {
