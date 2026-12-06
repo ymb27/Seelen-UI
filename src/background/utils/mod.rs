@@ -30,6 +30,18 @@ static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// used to share a single `.tmp` file: the first rename moved it away and the
 /// second one failed with `NotFound`.
 pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
+    atomic_write_file_with(path, |file| {
+        file.write_all(content)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })
+}
+
+fn atomic_write_file_with<F>(path: &Path, write_fn: F) -> Result<()>
+where
+    F: FnOnce(&mut File) -> std::io::Result<()>,
+{
     let dir = path.parent().ok_or("Path has no parent directory")?;
     create_dir_all(dir)?;
 
@@ -43,11 +55,16 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
         ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
 
-    let mut file = File::create(&tmp_path)?;
-    file.write_all(content)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file); // must close before rename on Windows
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        write_fn(&mut file)?;
+        Ok(())
+    })(); // file is dropped before rename on Windows
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
@@ -166,5 +183,38 @@ mod tests {
         let ids: std::collections::HashSet<String> =
             (0..1000).map(|_| date_based_hex_id()).collect();
         assert_eq!(ids.len(), 1000);
+    }
+
+    #[test]
+    fn atomic_write_file_replaces_content_and_cleans_tmp_on_failure() {
+        let dir = std::env::temp_dir().join(format!("seelen-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file_path = dir.join("state.json");
+        atomic_write_file(&file_path, b"{\"v\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "{\"v\":1}");
+        atomic_write_file(&file_path, b"{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "{\"v\":2}");
+
+        // Rename into an existing directory fails and must clean up its .tmp sibling.
+        let dir_target = dir.join("cannot_replace");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        assert!(atomic_write_file(&dir_target, b"data").is_err());
+
+        // Write/sync failure must preserve existing file content and clean up its .tmp sibling.
+        let write_fail = atomic_write_file_with(&file_path, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated sync failure"))
+        });
+        assert!(write_fail.is_err());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "{\"v\":2}");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -107,8 +107,11 @@ impl SystemTrayManager {
             .ok_or("Icon without key, its executable is unknown")?;
         {
             let mut configs = self.configs.lock();
-            set_promoted(&mut configs, &key, promoted);
-            storage::save(&configs)?;
+            update_configs_atomically(
+                &mut configs,
+                |next| set_promoted(next, &key, promoted),
+                storage::save,
+            )?;
         }
         Self::send(SystemTrayEvent::Changed);
         Ok(())
@@ -124,10 +127,65 @@ impl SystemTrayManager {
             .collect();
         {
             let mut configs = self.configs.lock();
-            reorder_configs(&mut configs, &keys);
-            storage::save(&configs)?;
+            update_configs_atomically(
+                &mut configs,
+                |next| reorder_configs(next, &keys),
+                storage::save,
+            )?;
         }
         Self::send(SystemTrayEvent::Changed);
         Ok(())
+    }
+}
+
+fn update_configs_atomically(
+    configs: &mut Vec<TrayIconConfig>,
+    mutate: impl FnOnce(&mut Vec<TrayIconConfig>),
+    persist: impl FnOnce(&[TrayIconConfig]) -> Result<()>,
+) -> Result<()> {
+    let mut next = configs.clone();
+    mutate(&mut next);
+    persist(&next)?;
+    *configs = next;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_persist_leaves_in_memory_configs_unchanged() {
+        let mut configs = vec![TrayIconConfig {
+            key: "a".into(),
+            is_promoted: false,
+        }];
+        let err = update_configs_atomically(
+            &mut configs,
+            |next| set_promoted(next, "a", true),
+            |_| Err("disk full".into()),
+        );
+        assert!(err.is_err());
+        assert!(!configs[0].is_promoted);
+    }
+
+    #[test]
+    fn successful_persist_commits_in_memory_configs() {
+        let mut configs = vec![TrayIconConfig {
+            key: "a".into(),
+            is_promoted: false,
+        }];
+        let mut saved_snapshot = Vec::new();
+        update_configs_atomically(
+            &mut configs,
+            |next| set_promoted(next, "a", true),
+            |next| {
+                saved_snapshot = next.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(configs[0].is_promoted);
+        assert!(saved_snapshot[0].is_promoted);
     }
 }
