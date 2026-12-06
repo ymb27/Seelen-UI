@@ -7,6 +7,26 @@ export function normalizeAppPath(path: string | null | undefined): string {
   return path.trim().replace(/\//g, "\\").toLowerCase();
 }
 
+export function normalizeWorkingDir(path: string | null | undefined): string {
+  const normalized = normalizeAppPath(path);
+  if (!normalized) return "";
+  const trimmed = normalized.replace(/\\+$/, "");
+  if (!trimmed) {
+    // Pure backslash root(s) such as `\` or `\\` must stay distinct from empty/unset.
+    return "\\";
+  }
+  // Preserve explicit drive root (`c:\`, `c:\\` -> `c:\`) without turning drive-relative `c:`
+  // into `c:\`.
+  if (trimmed.length === 2 && trimmed[1] === ":") {
+    return normalized.length > 2 ? `${trimmed}\\` : trimmed;
+  }
+  return trimmed;
+}
+
+function isShortcutPath(path: string | null | undefined): boolean {
+  return Boolean(path && path.trim().toLowerCase().endsWith(".lnk"));
+}
+
 export function getItemExecutablePath(
   item: Pick<AppOrFileWegItem, "path" | "relaunch">,
 ): string {
@@ -15,36 +35,100 @@ export function getItemExecutablePath(
 
 function normalizeRelaunchArgs(args: RelaunchArguments | null | undefined): string {
   if (!args) return "";
-  return (Array.isArray(args) ? args.join(" ") : args).trim().toLowerCase();
+  return (Array.isArray(args) ? args.join(" ") : args).trim();
 }
 
-function hasConflictingRelaunchArgs(
+function getItemWorkingDir(item: Pick<AppOrFileWegItem, "relaunch">): string {
+  return normalizeWorkingDir(item.relaunch?.workingDir);
+}
+
+function hasConflictingNonEmptyLaunchSpec(
   a: Pick<AppOrFileWegItem, "relaunch">,
   b: Pick<AppOrFileWegItem, "relaunch">,
 ): boolean {
   const argsA = normalizeRelaunchArgs(a.relaunch?.args);
   const argsB = normalizeRelaunchArgs(b.relaunch?.args);
-  return argsA !== "" && argsB !== "" && argsA !== argsB;
+  if (argsA !== "" && argsB !== "" && argsA !== argsB) {
+    return true;
+  }
+  const wdA = getItemWorkingDir(a);
+  const wdB = getItemWorkingDir(b);
+  return wdA !== "" && wdB !== "" && wdA !== wdB;
 }
 
-/**
- * Returns true when two dock app entries represent the same application:
- * - Both have a UMID: must match exactly (keeps browser profiles / PWAs separate).
- * - At least one lacks a UMID: same normalized executable path (unless they carry different launch args).
- */
-export function isSameAppOrFile(
+function hasIdenticalPinnedLaunchSpec(
   a: Pick<AppOrFileWegItem, "umid" | "path" | "relaunch">,
   b: Pick<AppOrFileWegItem, "umid" | "path" | "relaunch">,
 ): boolean {
-  if (a.umid && b.umid) {
-    return a.umid === b.umid;
+  const lnkA = isShortcutPath(a.path);
+  const lnkB = isShortcutPath(b.path);
+  if (lnkA || lnkB) {
+    if (!(lnkA && lnkB)) {
+      return false;
+    }
+    if (normalizeAppPath(a.path) !== normalizeAppPath(b.path)) {
+      return false;
+    }
+    if (a.relaunch && b.relaunch) {
+      return normalizeAppPath(a.relaunch.command) === normalizeAppPath(b.relaunch.command) &&
+        normalizeRelaunchArgs(a.relaunch.args) === normalizeRelaunchArgs(b.relaunch.args) &&
+        getItemWorkingDir(a) === getItemWorkingDir(b);
+    }
+    return true;
   }
-  const pathA = getItemExecutablePath(a);
-  const pathB = getItemExecutablePath(b);
-  if (!pathA || pathA !== pathB) {
+
+  if (
+    normalizeRelaunchArgs(a.relaunch?.args) !== normalizeRelaunchArgs(b.relaunch?.args) ||
+    getItemWorkingDir(a) !== getItemWorkingDir(b)
+  ) {
     return false;
   }
-  return !hasConflictingRelaunchArgs(a, b);
+
+  // Distinguish `shell:AppsFolder\<umid>` launches (non-`.lnk`, no `relaunch`, non-empty `umid`)
+  // from explicit custom `relaunch.command` launches (e.g. a helper exe sharing the same UMID).
+  const launchesViaAppsFolderA = !a.relaunch && Boolean(a.umid);
+  const launchesViaAppsFolderB = !b.relaunch && Boolean(b.umid);
+  if (launchesViaAppsFolderA || launchesViaAppsFolderB) {
+    return launchesViaAppsFolderA && launchesViaAppsFolderB && a.umid === b.umid;
+  }
+
+  const execA = getItemExecutablePath(a);
+  const execB = getItemExecutablePath(b);
+  return Boolean(execA && execA === execB);
+}
+
+/**
+ * Returns true when two dock app entries should be deduplicated into one item.
+ *
+ * - Both pinned: require identical launch semantics (path, command, exact-case args, workingDir)
+ *   so distinct shortcuts targeting the same executable are never collapsed.
+ * - At least one unpinned: match by UMID (if both present) or normalized executable path unless
+ *   both specify conflicting non-empty args or workingDir.
+ */
+export function isSameAppOrFile(
+  a: Pick<AppOrFileWegItem, "umid" | "path" | "relaunch" | "pinned">,
+  b: Pick<AppOrFileWegItem, "umid" | "path" | "relaunch" | "pinned">,
+): boolean {
+  const sameShortcut = isShortcutPath(a.path) &&
+    isShortcutPath(b.path) &&
+    normalizeAppPath(a.path) === normalizeAppPath(b.path) &&
+    (!a.umid || !b.umid || a.umid === b.umid);
+
+  const sameTarget = sameShortcut || (a.umid && b.umid ? a.umid === b.umid : (() => {
+    const pathA = getItemExecutablePath(a);
+    const pathB = getItemExecutablePath(b);
+    return Boolean(pathA && pathA === pathB);
+  })());
+
+  if (!sameTarget) {
+    return false;
+  }
+
+  if (a.pinned && b.pinned) {
+    return hasIdenticalPinnedLaunchSpec(a, b);
+  }
+
+  return !hasConflictingNonEmptyLaunchSpec(a, b);
 }
 
 export function itemMatchesWindowPath(
@@ -58,6 +142,110 @@ export function itemMatchesWindowPath(
   return itemCommand === winPath || itemPath === winPath;
 }
 
+export function resolveLaunchRequest(
+  item: Pick<AppOrFileWegItem, "path" | "umid" | "relaunch">,
+  elevated: boolean,
+): {
+  program: string;
+  args: RelaunchArguments | null;
+  workingDir: string | null;
+  elevated: boolean;
+} {
+  if (item.relaunch) {
+    return {
+      program: item.relaunch.command,
+      args: item.relaunch.args,
+      workingDir: item.relaunch.workingDir,
+      elevated,
+    };
+  }
+
+  // Shortcuts (.lnk) carry their own target, arguments, and working directory; launch them
+  // directly instead of routing through `shell:AppsFolder\<umid>` which discards shortcut options.
+  const program = isShortcutPath(item.path) ? item.path : (item.umid ? `shell:AppsFolder\\${item.umid}` : item.path);
+
+  return {
+    program,
+    args: null,
+    workingDir: null,
+    elevated,
+  };
+}
+
+function itemMatchesWindowRelaunch(
+  item: Pick<AppOrFileWegItem, "path" | "relaunch">,
+  win: Pick<UserAppWindow, "relaunch">,
+  ignoreUnknownWindowWorkingDir: boolean,
+): boolean {
+  if (!win.relaunch) return false;
+  const winCmd = normalizeAppPath(win.relaunch.command);
+  const itemCmd = getItemExecutablePath(item);
+  if (winCmd && itemCmd !== winCmd) {
+    return false;
+  }
+  if (normalizeRelaunchArgs(item.relaunch?.args) !== normalizeRelaunchArgs(win.relaunch.args)) {
+    return false;
+  }
+  const winWd = normalizeWorkingDir(win.relaunch.workingDir);
+  if (!winWd && ignoreUnknownWindowWorkingDir) {
+    return true;
+  }
+  return getItemWorkingDir(item) === winWd;
+}
+
+function pickBestRelaunchOwner<
+  T extends Pick<AppOrFileWegItem, "id" | "umid" | "path" | "relaunch">,
+>(
+  candidates: readonly T[],
+  win: Pick<UserAppWindow, "process" | "relaunch">,
+): T {
+  // Tier 1: exact command + args + workingDir match.
+  const exact = candidates.find((other) => itemMatchesWindowRelaunch(other, win, false));
+  if (exact) return exact;
+
+  // Tier 2: native window snapshots typically omit `workingDir`; match known command + args.
+  if (win.relaunch && !normalizeWorkingDir(win.relaunch.workingDir)) {
+    const byCmdAndArgs = candidates.find((other) => itemMatchesWindowRelaunch(other, win, true));
+    if (byCmdAndArgs) return byCmdAndArgs;
+  }
+
+  // Tier 3: match window process executable path against explicit item command/path.
+  const byPath = candidates.find((other) => itemMatchesWindowPath(other, win));
+  if (byPath) return byPath;
+
+  // Tier 4: prefer an unconstrained AppsFolder / default item over an unrelated explicit command.
+  return candidates.find((other) => !other.relaunch) ?? candidates[0]!;
+}
+
+/**
+ * Resolves the unique dock item that owns a running window among `allAppItems`.
+ *
+ * Keep in sync with `src/background/widgets/weg/cli.rs` (`find_window_owner`).
+ */
+export function findWindowOwner<
+  T extends Pick<AppOrFileWegItem, "id" | "umid" | "path" | "relaunch">,
+>(
+  win: Pick<UserAppWindow, "umid" | "process" | "relaunch">,
+  allAppItems: readonly T[],
+): T | null {
+  if (win.umid) {
+    const umidCandidates = allAppItems.filter((other) => other.umid === win.umid);
+    if (umidCandidates.length > 0) {
+      return pickBestRelaunchOwner(umidCandidates, win);
+    }
+  }
+
+  // Never let an item with a different non-empty UMID claim a window with `win.umid` via path
+  // fallback (e.g. pinned PWA.A must not claim running PWA.B sharing the same browser executable).
+  const pathCandidates = allAppItems.filter(
+    (other) => (!win.umid || !other.umid) && itemMatchesWindowPath(other, win),
+  );
+  if (pathCandidates.length === 0) {
+    return null;
+  }
+  return pickBestRelaunchOwner(pathCandidates, win);
+}
+
 /**
  * Matches running windows to a dock item.
  *
@@ -69,52 +257,77 @@ export function getWindowsForItem(
   allAppItems?: readonly Pick<AppOrFileWegItem, "id" | "umid" | "path" | "relaunch">[],
 ): UserAppWindow[] {
   return windows.filter((w) => {
+    if (allAppItems) {
+      return findWindowOwner(w, allAppItems)?.id === item.id;
+    }
+
     if (w.umid) {
       if (item.umid) {
         return item.umid === w.umid;
       }
-      if (allAppItems?.some((other) => other.umid === w.umid)) {
-        return false;
-      }
       return itemMatchesWindowPath(item, w);
     }
 
-    if (!itemMatchesWindowPath(item, w)) {
-      return false;
-    }
-
-    if (allAppItems) {
-      const owner = allAppItems.find((other) => itemMatchesWindowPath(other, w));
-      if (owner && owner.id !== item.id) {
-        return false;
-      }
-    }
-    return true;
+    return itemMatchesWindowPath(item, w);
   });
 }
 
 function mergeAppItems(existing: AppOrFileWegItem, duplicate: AppOrFileWegItem): AppOrFileWegItem {
-  const pinned = existing.pinned || duplicate.pinned;
   const existingHasUmid = Boolean(existing.umid);
   const duplicateHasUmid = Boolean(duplicate.umid);
 
-  if (!existingHasUmid && duplicateHasUmid) {
-    const keepShortcutPath = existing.pinned && existing.path.toLowerCase().endsWith(".lnk");
+  if (!existing.pinned && duplicate.pinned) {
+    const keepLaunchTarget = isShortcutPath(duplicate.path) || Boolean(duplicate.relaunch);
     return {
-      ...existing,
-      pinned,
-      umid: duplicate.umid,
-      displayName: existing.pinned ? existing.displayName : duplicate.displayName || existing.displayName,
-      path: keepShortcutPath ? existing.path : duplicate.path || existing.path,
-      relaunch: existing.relaunch ?? duplicate.relaunch,
+      ...duplicate,
+      umid: duplicateHasUmid || keepLaunchTarget ? duplicate.umid : existing.umid,
       preventPinning: existing.preventPinning && duplicate.preventPinning,
     };
+  }
+
+  const wasPinned = existing.pinned;
+  const pinned = wasPinned || duplicate.pinned;
+  // Only block unpinned running windows from injecting a UMID onto a custom pinned item;
+  // two pinned copies of the same .lnk share identity and should carry the identifying UMID.
+  const keepLaunchTarget = wasPinned &&
+    !duplicate.pinned &&
+    (isShortcutPath(existing.path) || Boolean(existing.relaunch));
+
+  let umid = existing.umid;
+  let displayName = existing.displayName;
+  let path = existing.path;
+  if (!existingHasUmid && duplicateHasUmid) {
+    if (!keepLaunchTarget) {
+      umid = duplicate.umid;
+    }
+    if (!wasPinned && duplicate.displayName) {
+      displayName = duplicate.displayName;
+    }
+    if (!wasPinned && duplicate.path) {
+      path = duplicate.path;
+    }
+  }
+
+  // Only allow another pinned copy (never an unpinned running window) to backfill an empty
+  // MSIX path or missing .lnk relaunch metadata on an already-pinned item.
+  if (!path && (!wasPinned || duplicate.pinned) && duplicate.path) {
+    path = duplicate.path;
+  }
+
+  let relaunch = existing.relaunch;
+  if (!wasPinned && !relaunch) {
+    relaunch = duplicate.relaunch;
+  } else if (wasPinned && duplicate.pinned && !relaunch && duplicate.relaunch && isShortcutPath(path)) {
+    relaunch = duplicate.relaunch;
   }
 
   return {
     ...existing,
     pinned,
-    relaunch: existing.relaunch ?? duplicate.relaunch,
+    umid,
+    displayName,
+    path,
+    relaunch,
     preventPinning: existing.preventPinning && duplicate.preventPinning,
   };
 }
@@ -137,8 +350,7 @@ export function deduplicateAppItems(items: readonly WegItem[]): {
     }
 
     const existingIdx = result.findIndex(
-      (candidate): candidate is AppOrFileWegItem =>
-        candidate.type === "AppOrFile" && isSameAppOrFile(candidate, item),
+      (candidate): candidate is AppOrFileWegItem => candidate.type === "AppOrFile" && isSameAppOrFile(candidate, item),
     );
 
     if (existingIdx === -1) {

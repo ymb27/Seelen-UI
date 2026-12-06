@@ -1,6 +1,6 @@
 import type { UserAppWindow } from "@seelen-ui/lib/types";
 import type { AppOrFileWegItem } from "../types.ts";
-import { itemMatchesWindowPath, normalizeAppPath } from "./dockItems.ts";
+import { findWindowOwner, normalizeAppPath } from "./dockItems.ts";
 
 export class AppWindowsIndex {
   private readonly byUmid = new Map<string, UserAppWindow[]>();
@@ -32,15 +32,15 @@ export class AppWindowsIndex {
 
     const windows: UserAppWindow[] = [];
     if (item.umid) {
-      windows.push(...(this.byUmid.get(item.umid) ?? []));
+      for (const w of this.byUmid.get(item.umid) ?? []) {
+        if (allAppItems && findWindowOwner(w, allAppItems)?.id !== item.id) continue;
+        windows.push(w);
+      }
       for (const path of [item.relaunch?.command, item.path]) {
         const normalized = normalizeAppPath(path);
         if (!normalized) continue;
         for (const w of this.byPath.get(normalized) ?? []) {
-          if (allAppItems) {
-            const owner = allAppItems.find((other) => itemMatchesWindowPath(other, w));
-            if (owner && owner.id !== item.id) continue;
-          }
+          if (allAppItems && findWindowOwner(w, allAppItems)?.id !== item.id) continue;
           windows.push(w);
         }
       }
@@ -49,12 +49,7 @@ export class AppWindowsIndex {
         const normalized = normalizeAppPath(path);
         if (!normalized) continue;
         for (const w of this.byAnyPath.get(normalized) ?? []) {
-          if (w.umid) {
-            if (allAppItems?.some((other) => other.umid === w.umid)) continue;
-          } else if (allAppItems) {
-            const owner = allAppItems.find((other) => itemMatchesWindowPath(other, w));
-            if (owner && owner.id !== item.id) continue;
-          }
+          if (allAppItems && findWindowOwner(w, allAppItems)?.id !== item.id) continue;
           windows.push(w);
         }
       }

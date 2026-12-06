@@ -181,6 +181,11 @@ fn initial_items() -> WegItems {
 fn update_weg_items_paths(items: &mut [WegItem]) {
     for item in items {
         if let WegItem::AppOrFile(data) = item
+            && !(data.pinned
+                && data
+                    .path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")))
             && let Some(umid) = &data.umid
             && let Ok(Some(app_path)) = shell::app_executable(umid)
         {

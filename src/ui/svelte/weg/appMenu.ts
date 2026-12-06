@@ -7,6 +7,7 @@ import { iconPackManager } from "libs/ui/svelte/components/Icon/index.ts";
 import { prefersDarkColorScheme } from "libs/ui/svelte/runes/DarkMode.svelte.ts";
 import { trayState } from "./state/getters.svelte.ts";
 import { getEndTaskTargets } from "./endTask.ts";
+import { resolveLaunchRequest } from "./state/dockItems.ts";
 
 const identifier = crypto.randomUUID();
 const onAppMenuClick = "weg::app_menu_click";
@@ -161,19 +162,5 @@ export function getUserApplicationContextMenu(
 }
 
 export function launchItem(item: AppOrFileWegItem, elevated: boolean) {
-  if (item.relaunch) {
-    return invoke(SeelenCommand.Run, {
-      program: item.relaunch.command,
-      args: item.relaunch.args,
-      workingDir: item.relaunch.workingDir,
-      elevated,
-    });
-  }
-
-  return invoke(SeelenCommand.Run, {
-    program: item.umid ? `shell:AppsFolder\\${item.umid}` : item.path,
-    args: null,
-    workingDir: null,
-    elevated,
-  });
+  return invoke(SeelenCommand.Run, resolveLaunchRequest(item, elevated));
 }

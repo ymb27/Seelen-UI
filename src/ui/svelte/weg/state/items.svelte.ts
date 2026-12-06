@@ -90,12 +90,19 @@ subscribe(SeelenEvent.WegAddItem, (e) => {
 
   // the app could already be on the dock, pinned or only open, so it is pinned instead of
   // being added again.
-  const existing = _dockState.items.find(
+  const existingIdx = _dockState.items.findIndex(
     (i): i is AppOrFileWegItem => i.type === "AppOrFile" && isSameAppOrFile(i, item),
   );
-  if (existing) {
+  if (existingIdx !== -1) {
+    const existing = _dockState.items[existingIdx] as AppOrFileWegItem;
     if (!existing.pinned) {
-      dockStateActions.pinApp(existing.id);
+      const items = [..._dockState.items];
+      items[existingIdx] = {
+        ...item,
+        id: existing.id,
+        pinned: true,
+      };
+      _dockState = { ..._dockState, items };
     }
     return;
   }

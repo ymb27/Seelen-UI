@@ -1,4 +1,7 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -264,6 +267,32 @@ fn normalize_app_path(path: &str) -> String {
     path.trim().replace('/', "\\").to_lowercase()
 }
 
+fn normalize_working_dir(path: &str) -> String {
+    let normalized = normalize_app_path(path);
+    if normalized.is_empty() {
+        return normalized;
+    }
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        // Pure backslash root(s) such as `\` or `\\` must stay distinct from empty/unset.
+        return "\\".to_string();
+    }
+    // Preserve explicit drive root (`c:\`, `c:\\` -> `c:\`) without turning drive-relative `c:`
+    // into `c:\`.
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        if normalized.len() > 2 {
+            return format!("{trimmed}\\");
+        }
+        return trimmed.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn is_shortcut_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+}
+
 fn item_executable_path(item: &WegItemData) -> String {
     item.relaunch
         .as_ref()
@@ -272,58 +301,167 @@ fn item_executable_path(item: &WegItemData) -> String {
         .unwrap_or_else(|| normalize_app_path(&item.path.to_string_lossy()))
 }
 
-fn has_conflicting_relaunch_args(a: &WegItemData, b: &WegItemData) -> bool {
-    let args_a = a
-        .relaunch
+fn item_relaunch_args(item: &WegItemData) -> String {
+    item.relaunch
         .as_ref()
         .and_then(|r| r.args.as_ref())
-        .map(|args| args.to_string().trim().to_lowercase())
-        .unwrap_or_default();
-    let args_b = b
-        .relaunch
+        .map(|args| args.to_string().trim().to_string())
+        .unwrap_or_default()
+}
+
+fn item_working_dir(item: &WegItemData) -> String {
+    item.relaunch
         .as_ref()
-        .and_then(|r| r.args.as_ref())
-        .map(|args| args.to_string().trim().to_lowercase())
-        .unwrap_or_default();
-    !args_a.is_empty() && !args_b.is_empty() && args_a != args_b
+        .and_then(|r| r.working_dir.as_ref())
+        .map(|dir| normalize_working_dir(&dir.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+fn has_conflicting_non_empty_launch_spec(a: &WegItemData, b: &WegItemData) -> bool {
+    let args_a = item_relaunch_args(a);
+    let args_b = item_relaunch_args(b);
+    if !args_a.is_empty() && !args_b.is_empty() && args_a != args_b {
+        return true;
+    }
+    let wd_a = item_working_dir(a);
+    let wd_b = item_working_dir(b);
+    !wd_a.is_empty() && !wd_b.is_empty() && wd_a != wd_b
+}
+
+fn has_identical_pinned_launch_spec(a: &WegItemData, b: &WegItemData) -> bool {
+    let lnk_a = is_shortcut_path(&a.path);
+    let lnk_b = is_shortcut_path(&b.path);
+    if lnk_a || lnk_b {
+        if !(lnk_a && lnk_b) {
+            return false;
+        }
+        if normalize_app_path(&a.path.to_string_lossy())
+            != normalize_app_path(&b.path.to_string_lossy())
+        {
+            return false;
+        }
+        if let (Some(ra), Some(rb)) = (&a.relaunch, &b.relaunch) {
+            return normalize_app_path(&ra.command) == normalize_app_path(&rb.command)
+                && item_relaunch_args(a) == item_relaunch_args(b)
+                && item_working_dir(a) == item_working_dir(b);
+        }
+        return true;
+    }
+
+    if item_relaunch_args(a) != item_relaunch_args(b) || item_working_dir(a) != item_working_dir(b)
+    {
+        return false;
+    }
+
+    let umid_a = a.umid.as_deref().filter(|u| !u.is_empty());
+    let umid_b = b.umid.as_deref().filter(|u| !u.is_empty());
+
+    // Distinguish `shell:AppsFolder\<umid>` launches (non-`.lnk`, `relaunch: None`, `umid: Some`)
+    // from explicit custom `relaunch.command` launches (e.g. a helper exe sharing the same UMID).
+    let launches_via_apps_folder_a = a.relaunch.is_none() && umid_a.is_some();
+    let launches_via_apps_folder_b = b.relaunch.is_none() && umid_b.is_some();
+    if launches_via_apps_folder_a || launches_via_apps_folder_b {
+        return launches_via_apps_folder_a && launches_via_apps_folder_b && umid_a == umid_b;
+    }
+
+    let exec_a = item_executable_path(a);
+    let exec_b = item_executable_path(b);
+    !exec_a.is_empty() && exec_a == exec_b
 }
 
 fn is_same_app_item(a: &WegItemData, b: &WegItemData) -> bool {
     let umid_a = a.umid.as_deref().filter(|u| !u.is_empty());
     let umid_b = b.umid.as_deref().filter(|u| !u.is_empty());
-    if let (Some(ua), Some(ub)) = (umid_a, umid_b) {
-        return ua == ub;
+
+    let same_shortcut = is_shortcut_path(&a.path)
+        && is_shortcut_path(&b.path)
+        && normalize_app_path(&a.path.to_string_lossy())
+            == normalize_app_path(&b.path.to_string_lossy())
+        && match (umid_a, umid_b) {
+            (Some(ua), Some(ub)) => ua == ub,
+            _ => true,
+        };
+
+    let same_target = same_shortcut
+        || match (umid_a, umid_b) {
+            (Some(ua), Some(ub)) => ua == ub,
+            _ => {
+                let path_a = item_executable_path(a);
+                let path_b = item_executable_path(b);
+                !path_a.is_empty() && path_a == path_b
+            }
+        };
+
+    if !same_target {
+        return false;
     }
 
-    let path_a = item_executable_path(a);
-    let path_b = item_executable_path(b);
-    !path_a.is_empty() && path_a == path_b && !has_conflicting_relaunch_args(a, b)
+    if a.pinned && b.pinned {
+        return has_identical_pinned_launch_spec(a, b);
+    }
+
+    !has_conflicting_non_empty_launch_spec(a, b)
 }
 
 fn merge_app_item(existing: &mut WegItemData, duplicate: WegItemData) {
-    let was_pinned = existing.pinned;
-    existing.pinned = existing.pinned || duplicate.pinned;
-    existing.prevent_pinning = existing.prevent_pinning && duplicate.prevent_pinning;
-
     let existing_has_umid = existing.umid.as_deref().is_some_and(|u| !u.is_empty());
     let dup_has_umid = duplicate.umid.as_deref().is_some_and(|u| !u.is_empty());
+    let dup_pinned = duplicate.pinned;
+
+    // When an unpinned running item appeared before a pinned launch item, preserve the pinned
+    // item's identity, display name, path, and relaunch specification.
+    if !existing.pinned && dup_pinned {
+        let mut pinned = duplicate;
+        if !dup_has_umid
+            && existing_has_umid
+            && !is_shortcut_path(&pinned.path)
+            && pinned.relaunch.is_none()
+        {
+            pinned.umid = existing.umid.clone();
+        }
+        pinned.prevent_pinning = existing.prevent_pinning && pinned.prevent_pinning;
+        *existing = pinned;
+        return;
+    }
+
+    let was_pinned = existing.pinned;
+    existing.pinned = existing.pinned || dup_pinned;
+    existing.prevent_pinning = existing.prevent_pinning && duplicate.prevent_pinning;
 
     if !existing_has_umid && dup_has_umid {
-        let keep_shortcut_path = was_pinned
-            && existing
-                .path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
-        existing.umid = duplicate.umid;
+        // Only block unpinned running windows from injecting a UMID onto a custom pinned item;
+        // two pinned copies of the same .lnk share identity and should carry the identifying UMID.
+        let keep_launch_target = was_pinned
+            && !dup_pinned
+            && (is_shortcut_path(&existing.path) || existing.relaunch.is_some());
+        if !keep_launch_target {
+            existing.umid = duplicate.umid;
+        }
         if !was_pinned && !duplicate.display_name.is_empty() {
             existing.display_name = duplicate.display_name;
         }
-        if !keep_shortcut_path && !duplicate.path.as_os_str().is_empty() {
-            existing.path = duplicate.path;
+        if !was_pinned && !duplicate.path.as_os_str().is_empty() {
+            existing.path = duplicate.path.clone();
         }
     }
 
-    if existing.relaunch.is_none() {
+    // Only allow another pinned copy (never an unpinned running window) to backfill an empty
+    // MSIX path or missing .lnk relaunch metadata on an already-pinned item.
+    if existing.path.as_os_str().is_empty()
+        && (!was_pinned || dup_pinned)
+        && !duplicate.path.as_os_str().is_empty()
+    {
+        existing.path = duplicate.path;
+    }
+
+    if !was_pinned && existing.relaunch.is_none() {
+        existing.relaunch = duplicate.relaunch;
+    } else if was_pinned
+        && dup_pinned
+        && existing.relaunch.is_none()
+        && duplicate.relaunch.is_some()
+        && is_shortcut_path(&existing.path)
+    {
         existing.relaunch = duplicate.relaunch;
     }
 }
@@ -427,5 +565,398 @@ mod tests {
 
         items.deduplicate_apps();
         assert_eq!(items.center.len(), 2);
+    }
+
+    #[test]
+    fn preserves_pinned_items_with_distinct_launch_semantics() {
+        use crate::system_state::{Relaunch, RelaunchArguments};
+
+        let exe = r"C:\Tools\app.exe";
+        let with_relaunch =
+            |name: &str, path: &str, umid: Option<&str>, args: Option<&str>, wd: Option<&str>| {
+                WegItem::AppOrFile(WegItemData {
+                    id: uuid::Uuid::new_v4(),
+                    display_name: name.into(),
+                    umid: umid.map(str::to_string),
+                    path: path.into(),
+                    pinned: true,
+                    prevent_pinning: false,
+                    relaunch: Some(Relaunch {
+                        command: exe.into(),
+                        args: args.map(|a| RelaunchArguments::String(a.into())),
+                        working_dir: wd.map(PathBuf::from),
+                        icon: None,
+                    }),
+                })
+            };
+
+        // Different working dirs (including drive root vs subfolder)
+        let mut by_wd = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![
+                with_relaunch("App Root", exe, None, None, Some(r"C:\")),
+                with_relaunch("App Work", exe, None, None, Some(r"C:\Work")),
+            ],
+            right: vec![],
+        };
+        by_wd.deduplicate_apps();
+        assert_eq!(by_wd.center.len(), 2);
+
+        // Case-sensitive args
+        let mut by_case_args = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![
+                with_relaunch("App Upper", exe, None, Some("-Profile Dev"), None),
+                with_relaunch("App Lower", exe, None, Some("-profile dev"), None),
+            ],
+            right: vec![],
+        };
+        by_case_args.deduplicate_apps();
+        assert_eq!(by_case_args.center.len(), 2);
+
+        // Empty args vs non-empty args
+        let mut by_empty_vs_args = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![
+                with_relaunch("App Plain", exe, None, None, None),
+                with_relaunch("App Flag", exe, None, Some("--work"), None),
+            ],
+            right: vec![],
+        };
+        by_empty_vs_args.deduplicate_apps();
+        assert_eq!(by_empty_vs_args.center.len(), 2);
+
+        // Same UMID but different working_dir
+        let mut same_umid_diff_wd = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![
+                with_relaunch("Code A", exe, Some("VSCode"), None, Some(r"C:\RepoA")),
+                with_relaunch("Code B", exe, Some("VSCode"), None, Some(r"C:\RepoB")),
+            ],
+            right: vec![],
+        };
+        same_umid_diff_wd.deduplicate_apps();
+        assert_eq!(same_umid_diff_wd.center.len(), 2);
+
+        // Two distinct pinned .lnk shortcuts pointing to the same exe
+        let mut two_lnks = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![
+                with_relaunch("Lnk A", r"C:\Shortcuts\A.lnk", None, None, None),
+                with_relaunch("Lnk B", r"C:\Shortcuts\B.lnk", None, None, None),
+            ],
+            right: vec![],
+        };
+        two_lnks.deduplicate_apps();
+        assert_eq!(two_lnks.center.len(), 2);
+    }
+
+    #[test]
+    fn preserves_pinned_shortcut_identity_and_target_when_merging_unpinned_item() {
+        let exe = r"C:\Program Files\Demo\demo.exe";
+        let pinned_id = uuid::Uuid::new_v4();
+        let unpinned = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "Demo Window".into(),
+            umid: Some("Vendor.Demo".into()),
+            path: exe.into(),
+            pinned: false,
+            prevent_pinning: false,
+            relaunch: None,
+        });
+        let pinned_lnk = WegItem::AppOrFile(WegItemData {
+            id: pinned_id,
+            display_name: "My Custom Shortcut".into(),
+            umid: None,
+            path: r"C:\Shortcuts\Demo.lnk".into(),
+            pinned: true,
+            prevent_pinning: false,
+            relaunch: Some(crate::system_state::Relaunch {
+                command: exe.into(),
+                args: None,
+                working_dir: None,
+                icon: None,
+            }),
+        });
+
+        let mut items = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![unpinned, pinned_lnk],
+            right: vec![],
+        };
+        items.deduplicate_apps();
+        assert_eq!(items.center.len(), 1);
+        let WegItem::AppOrFile(merged) = &items.center[0] else {
+            panic!("expected AppOrFile");
+        };
+        assert_eq!(merged.id, pinned_id);
+        assert!(merged.pinned);
+        assert_eq!(merged.display_name, "My Custom Shortcut");
+        assert_eq!(merged.path, PathBuf::from(r"C:\Shortcuts\Demo.lnk"));
+        assert_eq!(merged.umid, None);
+    }
+
+    #[test]
+    fn deduplicates_msix_empty_path_with_resolved_path_and_same_lnk_with_or_without_relaunch() {
+        let msix_empty = app_item("Terminal", Some("Microsoft.WindowsTerminal!App"), "", true);
+        let msix_resolved = app_item(
+            "Terminal",
+            Some("Microsoft.WindowsTerminal!App"),
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\wt.exe",
+            true,
+        );
+        let mut msix_items = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![msix_empty, msix_resolved],
+            right: vec![],
+        };
+        msix_items.deduplicate_apps();
+        assert_eq!(msix_items.center.len(), 1);
+        let WegItem::AppOrFile(merged_msix) = &msix_items.center[0] else {
+            panic!("expected AppOrFile");
+        };
+        assert_eq!(
+            merged_msix.path,
+            PathBuf::from(r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\wt.exe")
+        );
+
+        let lnk = r"C:\Shortcuts\Code.lnk";
+        let imported_lnk = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "VS Code".into(),
+            umid: Some("Microsoft.VisualStudioCode".into()),
+            path: lnk.into(),
+            pinned: true,
+            prevent_pinning: false,
+            relaunch: Some(crate::system_state::Relaunch {
+                command: r"C:\Apps\Code.exe".into(),
+                args: None,
+                working_dir: None,
+                icon: None,
+            }),
+        });
+        let repinned_lnk = app_item("VS Code", Some("Microsoft.VisualStudioCode"), lnk, true);
+        let mut lnk_items = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![imported_lnk, repinned_lnk],
+            right: vec![],
+        };
+        lnk_items.deduplicate_apps();
+        assert_eq!(lnk_items.center.len(), 1);
+    }
+
+    #[test]
+    fn working_dir_normalization_distinguishes_drive_relative_drive_root_and_backslash_root() {
+        assert_eq!(normalize_working_dir("C:"), "c:");
+        assert_eq!(normalize_working_dir(r"C:\"), r"c:\");
+        assert_eq!(normalize_working_dir(r"C:\\"), r"c:\");
+        assert_eq!(normalize_working_dir(r"\"), r"\");
+        assert_eq!(normalize_working_dir(r"\\"), r"\");
+        assert_eq!(normalize_working_dir(""), "");
+        assert_eq!(normalize_working_dir(r"C:\Work\"), r"c:\work");
+    }
+
+    #[test]
+    fn shortcut_without_umid_dedupes_relaunch_and_keeps_explicit_differences_and_pinned_immutability()
+     {
+        use crate::system_state::{Relaunch, RelaunchArguments};
+
+        let lnk = r"C:\Shortcuts\Tool.lnk";
+        let imported = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "Tool".into(),
+            umid: None,
+            path: lnk.into(),
+            pinned: true,
+            prevent_pinning: false,
+            relaunch: Some(Relaunch {
+                command: r"C:\Tools\tool.exe".into(),
+                args: None,
+                working_dir: None,
+                icon: None,
+            }),
+        });
+        let repinned = app_item("Tool", None, lnk, true);
+        let mut same_lnk_no_umid = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![imported.clone(), repinned],
+            right: vec![],
+        };
+        same_lnk_no_umid.deduplicate_apps();
+        assert_eq!(same_lnk_no_umid.center.len(), 1);
+
+        // Two explicit relaunch specs on the same .lnk with different command or empty vs non-empty args stay separate.
+        let explicit_diff_cmd = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "Tool Alt".into(),
+            umid: None,
+            path: lnk.into(),
+            pinned: true,
+            prevent_pinning: false,
+            relaunch: Some(Relaunch {
+                command: r"C:\Tools\other.exe".into(),
+                args: None,
+                working_dir: None,
+                icon: None,
+            }),
+        });
+        let explicit_with_args = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "Tool Work".into(),
+            umid: None,
+            path: lnk.into(),
+            pinned: true,
+            prevent_pinning: false,
+            relaunch: Some(Relaunch {
+                command: r"C:\Tools\tool.exe".into(),
+                args: Some(RelaunchArguments::String("--work".into())),
+                working_dir: None,
+                icon: None,
+            }),
+        });
+        let mut diff_cmd_items = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![imported.clone(), explicit_diff_cmd],
+            right: vec![],
+        };
+        diff_cmd_items.deduplicate_apps();
+        assert_eq!(diff_cmd_items.center.len(), 2);
+
+        let mut diff_args_items = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![imported, explicit_with_args],
+            right: vec![],
+        };
+        diff_args_items.deduplicate_apps();
+        assert_eq!(diff_args_items.center.len(), 2);
+
+        // Unpinned running item must NEVER backfill relaunch onto a pinned .lnk in either order.
+        let pinned_work_lnk = app_item("Work", Some("Vendor.App"), r"C:\Shortcuts\work.lnk", true);
+        let running_default = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "App".into(),
+            umid: Some("Vendor.App".into()),
+            path: r"C:\Apps\app.exe".into(),
+            pinned: false,
+            prevent_pinning: false,
+            relaunch: Some(Relaunch {
+                command: r"C:\Apps\app.exe".into(),
+                args: Some(RelaunchArguments::String("--default".into())),
+                working_dir: None,
+                icon: None,
+            }),
+        });
+        for order in [
+            vec![pinned_work_lnk.clone(), running_default.clone()],
+            vec![running_default, pinned_work_lnk],
+        ] {
+            let mut items = WegItems {
+                is_reorder_disabled: false,
+                left: vec![],
+                center: order,
+                right: vec![],
+            };
+            items.deduplicate_apps();
+            assert_eq!(items.center.len(), 1);
+            let WegItem::AppOrFile(merged) = &items.center[0] else {
+                panic!("expected AppOrFile");
+            };
+            assert!(merged.pinned);
+            assert_eq!(merged.path, PathBuf::from(r"C:\Shortcuts\work.lnk"));
+            assert!(merged.relaunch.is_none());
+        }
+
+        // Bare pinned .lnk followed by two explicit pinned variants of the same .lnk keeps 2 items
+        // regardless of order (backfilling explicit relaunch only from pinned copies).
+        let bare_lnk = app_item("Tool", None, lnk, true);
+        let lnk_work = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "Tool Work".into(),
+            umid: Some("Vendor.Tool".into()),
+            path: lnk.into(),
+            pinned: true,
+            prevent_pinning: false,
+            relaunch: Some(Relaunch {
+                command: r"C:\Tools\tool.exe".into(),
+                args: Some(RelaunchArguments::String("--work".into())),
+                working_dir: None,
+                icon: None,
+            }),
+        });
+        let lnk_play = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "Tool Play".into(),
+            umid: Some("Vendor.Tool".into()),
+            path: lnk.into(),
+            pinned: true,
+            prevent_pinning: false,
+            relaunch: Some(Relaunch {
+                command: r"C:\Tools\tool.exe".into(),
+                args: Some(RelaunchArguments::String("--play".into())),
+                working_dir: None,
+                icon: None,
+            }),
+        });
+        for order in [
+            vec![bare_lnk.clone(), lnk_work.clone(), lnk_play.clone()],
+            vec![bare_lnk.clone(), lnk_play.clone(), lnk_work.clone()],
+            vec![lnk_work.clone(), bare_lnk.clone(), lnk_play.clone()],
+            vec![lnk_work.clone(), lnk_play.clone(), bare_lnk.clone()],
+            vec![lnk_play.clone(), bare_lnk.clone(), lnk_work.clone()],
+            vec![lnk_play, lnk_work, bare_lnk],
+        ] {
+            let mut items = WegItems {
+                is_reorder_disabled: false,
+                left: vec![],
+                center: order,
+                right: vec![],
+            };
+            items.deduplicate_apps();
+            assert_eq!(items.center.len(), 2);
+            for item in &items.center {
+                let WegItem::AppOrFile(data) = item else {
+                    panic!("expected AppOrFile");
+                };
+                assert_eq!(data.umid.as_deref(), Some("Vendor.Tool"));
+                assert!(data.relaunch.is_some());
+            }
+        }
+
+        // Packaged MSIX (AppsFolder launch) vs explicit custom helper command sharing the same UMID
+        // must remain 2 distinct pinned items even when args/workingDir are empty.
+        let msix_appsfolder = app_item("Terminal", Some("Pkg!App"), "", true);
+        let custom_helper = WegItem::AppOrFile(WegItemData {
+            id: uuid::Uuid::new_v4(),
+            display_name: "Helper".into(),
+            umid: Some("Pkg!App".into()),
+            path: "".into(),
+            pinned: true,
+            prevent_pinning: false,
+            relaunch: Some(Relaunch {
+                command: r"C:\Tools\helper.exe".into(),
+                args: None,
+                working_dir: None,
+                icon: None,
+            }),
+        });
+        let mut msix_vs_helper = WegItems {
+            is_reorder_disabled: false,
+            left: vec![],
+            center: vec![msix_appsfolder, custom_helper],
+            right: vec![],
+        };
+        msix_vs_helper.deduplicate_apps();
+        assert_eq!(msix_vs_helper.center.len(), 2);
     }
 }
