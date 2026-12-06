@@ -61,6 +61,17 @@ export function isDesktopOrEmptyFocus(
 }
 
 /**
+ * Returns all non-minimized interactable windows on active workspaces across all monitors (plus
+ * pinned and not-yet-assigned windows via `windowsOnActiveWorkspaces`).
+ */
+export function selectActiveWindows<W extends Pick<UserAppWindow, "id" | "isIconic">>(
+  interactables: readonly W[],
+  virtualDesktops: VirtualDesktops,
+): W[] {
+  return windowsOnActiveWorkspaces([...interactables], virtualDesktops).filter((w) => !w.isIconic);
+}
+
+/**
  * Returns non-minimized interactable windows on `monitorId` belonging to the monitor's active
  * workspace (plus pinned and not-yet-assigned windows via `windowsOnActiveWorkspaces`).
  */
@@ -74,9 +85,7 @@ export function selectMonitorActiveWindows<
   if (!monitorId) {
     return [];
   }
-  return windowsOnActiveWorkspaces([...interactables], virtualDesktops).filter(
-    (w) => w.monitor === monitorId && !w.isIconic,
-  );
+  return selectActiveWindows(interactables, virtualDesktops).filter((w) => w.monitor === monitorId);
 }
 
 export interface ShellBarOverlapInput {
@@ -124,34 +133,46 @@ export function isShellBarOverlapped(input: ShellBarOverlapInput): boolean {
     return false;
   }
 
-  const focusedTracked = interactables.some(
-    (w) =>
-      w.id === focused.id ||
-      (Boolean(focused.ownerId) && focused.ownerId !== NULL_WINDOW_ID && w.id === focused.ownerId),
+  const focusedDirectTracked = interactables.some((w) => w.id === focused.id);
+  const focusedOwnerId = Boolean(focused.ownerId) && focused.ownerId !== NULL_WINDOW_ID ? focused.ownerId : null;
+  const focusedOwnerTracked = Boolean(
+    focusedOwnerId && interactables.some((w) => w.id === focusedOwnerId),
   );
+  const focusedTracked = focusedDirectTracked || focusedOwnerTracked;
 
   if (!focusedTracked && isDesktopOrEmptyFocus(focused)) {
     return false;
   }
 
-  const activeMonitorWindows = selectMonitorActiveWindows(interactables, virtualDesktops, monitorId);
-  if (activeMonitorWindows.some((w) => rectsOverlap(barRect, w.rect))) {
+  // Overlap uses physical geometry across all active-workspace windows on any monitor so windows
+  // assigned to a neighboring monitor whose bounds span onto `barRect` are detected.
+  const activeWindows = selectActiveWindows(interactables, virtualDesktops);
+  if (activeWindows.some((w) => rectsOverlap(barRect, w.rect))) {
     return true;
   }
 
-  // Also check the focused window's own rect on this monitor (covers owned modals and untracked
-  // non-shell windows such as elevated apps). Skip Seelen's own widgets so a popup on one bar
-  // doesn't look like an overlapping user window.
+  // Skip Seelen's own widgets so a popup on one bar doesn't look like an overlapping user window.
   const focusedIsSeelenWidget = widgetStatuses.some(
     (w) =>
       Boolean(w.webviewWindowId) &&
       (w.webviewWindowId === focused.id || w.webviewWindowId === focused.ownerId),
   );
-  if (!focusedIsSeelenWidget && focused.monitor === monitorId && rectsOverlap(barRect, focused.rect)) {
-    return true;
+  if (focusedIsSeelenWidget) {
+    return false;
   }
 
-  return false;
+  // Distinguish:
+  // 1. Tracked window filtered out of `activeWindows` (minimized / inactive workspace) -> never re-add via focused.rect.
+  // 2. Active tracked window whose cached `w.rect` was null/stale -> allow `focused.rect` fallback.
+  // 3. Owned modal whose owner is active in `activeWindows` -> check the modal's own rect.
+  // 4. Truly untracked non-shell foreground window (e.g. elevated app) -> check its physical rect across monitors.
+  if (focusedDirectTracked) {
+    return activeWindows.some((w) => w.id === focused.id) && rectsOverlap(barRect, focused.rect);
+  }
+  if (focusedOwnerTracked) {
+    return activeWindows.some((w) => w.id === focusedOwnerId) && rectsOverlap(barRect, focused.rect);
+  }
+  return rectsOverlap(barRect, focused.rect);
 }
 
 /**

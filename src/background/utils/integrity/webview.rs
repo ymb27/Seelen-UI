@@ -67,31 +67,95 @@ fn open_webview2_download() -> Result<()> {
 pub async fn check_for_webview_optimal_state() -> bool {
     log::info!("Testing webview optimal state...");
 
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<()>>();
 
-    std::thread::spawn(|| {
-        let label = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("@seelen/integrity");
-        let window = tauri::WebviewWindowBuilder::new(
-            get_app_handle(),
-            &label,
-            tauri::WebviewUrl::App("vanilla/integrity/index.html".into()),
-        )
-        .visible(false)
-        .build()?;
-        crate::widgets::webview::native_window(&window)?; // build could not fail so we check for the handle.
-        window.destroy()?; // close the fake window
-        let _ = tx.send(());
-        Result::Ok(())
+    std::thread::spawn(move || {
+        let outcome = (|| -> Result<()> {
+            let label =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("@seelen/integrity");
+            let window = tauri::WebviewWindowBuilder::new(
+                get_app_handle(),
+                &label,
+                tauri::WebviewUrl::App("vanilla/integrity/index.html".into()),
+            )
+            .visible(false)
+            .build()?;
+
+            let handle_check = crate::widgets::webview::native_window(&window);
+            let destroy_res = window.destroy();
+            handle_check?;
+            destroy_res?;
+            Ok(())
+        })();
+        let _ = tx.send(outcome);
     });
 
-    tokio::select! {
-        _ = rx => {
+    await_webview_check(rx, std::time::Duration::from_secs(3)).await
+}
+
+async fn await_webview_check(
+    rx: tokio::sync::oneshot::Receiver<Result<()>>,
+    timeout: std::time::Duration,
+) -> bool {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(Ok(()))) => {
             log::info!("Webview optimal state confirmed.");
             true
         }
-        _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+        Ok(Ok(Err(err))) => {
+            log::error!("Webview optimal state check failed: {err}");
+            false
+        }
+        Ok(Err(_)) => {
+            log::error!("Webview optimal state check aborted before reporting a result.");
+            false
+        }
+        Err(_) => {
             log::error!("Webview optimal state check timed out.");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn webview_check_accepts_explicit_ok_only() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Ok(())).unwrap();
+            assert!(await_webview_check(rx, Duration::from_millis(50)).await);
+        });
+    }
+
+    #[test]
+    fn webview_check_rejects_error_dropped_sender_and_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Explicit Err from probe thread
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Err("build failed".into())).unwrap();
+            assert!(!await_webview_check(rx, Duration::from_millis(50)).await);
+
+            // Sender dropped without sending (e.g. thread panic)
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<()>>();
+            drop(tx);
+            assert!(!await_webview_check(rx, Duration::from_millis(50)).await);
+
+            // Timeout with late send arriving after deadline
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<()>>();
+            assert!(!await_webview_check(rx, Duration::from_millis(10)).await);
+            assert!(tx.send(Ok(())).is_err());
+        });
     }
 }

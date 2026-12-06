@@ -368,3 +368,234 @@ test("isShellBarOverlapped respects active workspace, multi-monitor, and unrelat
     true,
   );
 });
+
+test("isShellBarOverlapped detects cross-monitor spanning windows and guards filtered-out tracked focus", () => {
+  const negLeftDock: Rect = { left: -1920, top: 1008, right: 0, bottom: 1080 };
+  const desktops: VirtualDesktops = {
+    monitors: {
+      "monitor-left": {
+        active_workspace: "ws-l1",
+        workspaces: [[
+          { id: "ws-l1", name: null, icon: null, wallpaper: null, windows: ["left-small"] },
+          { id: "ws-l2", name: null, icon: null, wallpaper: null, windows: ["left-inactive"] },
+        ]],
+      },
+      "monitor-right": {
+        active_workspace: "ws-r1",
+        workspaces: [[
+          { id: "ws-r1", name: null, icon: null, wallpaper: null, windows: ["right-spanning", "right-touching"] },
+        ]],
+      },
+    },
+    pinned: [],
+    switching: false,
+  };
+
+  // Window owned by monitor-right whose left edge crosses into monitor-left's negative-coord dock
+  assert.equal(
+    isShellBarOverlapped({
+      barRect: negLeftDock,
+      monitorId: "monitor-left",
+      focused: {
+        id: "right-spanning",
+        ownerId: "0_0_0",
+        exe: "app.exe",
+        class: "App",
+        monitor: "monitor-right",
+        rect: { left: -120, top: 200, right: 1400, bottom: 1060 },
+      },
+      interactables: [
+        {
+          id: "right-spanning",
+          monitor: "monitor-right",
+          isIconic: false,
+          rect: { left: -120, top: 200, right: 1400, bottom: 1060 },
+        },
+      ],
+      virtualDesktops: desktops,
+      widgetStatuses: APPS_MENU_STATUS,
+      selfWindowId: "dock-left",
+    }),
+    true,
+  );
+
+  // Edge-touching only (left === 0 === negLeftDock.right) must NOT count as overlap
+  assert.equal(
+    isShellBarOverlapped({
+      barRect: negLeftDock,
+      monitorId: "monitor-left",
+      focused: {
+        id: "right-touching",
+        ownerId: "0_0_0",
+        exe: "app.exe",
+        class: "App",
+        monitor: "monitor-right",
+        rect: { left: 0, top: 200, right: 1400, bottom: 1060 },
+      },
+      interactables: [
+        {
+          id: "right-touching",
+          monitor: "monitor-right",
+          isIconic: false,
+          rect: { left: 0, top: 200, right: 1400, bottom: 1060 },
+        },
+      ],
+      virtualDesktops: desktops,
+      widgetStatuses: APPS_MENU_STATUS,
+      selfWindowId: "dock-left",
+    }),
+    false,
+  );
+
+  // Tracked window filtered out (inactive workspace or minimized) must NOT trigger via focused.rect
+  assert.equal(
+    isShellBarOverlapped({
+      barRect: negLeftDock,
+      monitorId: "monitor-left",
+      focused: {
+        id: "left-inactive",
+        ownerId: "0_0_0",
+        exe: "app.exe",
+        class: "App",
+        monitor: "monitor-left",
+        rect: { left: -1920, top: 0, right: 0, bottom: 1080 },
+      },
+      interactables: [
+        {
+          id: "left-inactive",
+          monitor: "monitor-left",
+          isIconic: false,
+          rect: { left: -1920, top: 0, right: 0, bottom: 1080 },
+        },
+      ],
+      virtualDesktops: desktops,
+      widgetStatuses: APPS_MENU_STATUS,
+      selfWindowId: "dock-left",
+    }),
+    false,
+  );
+
+  // Minimized tracked window must NOT trigger via focused.rect
+  assert.equal(
+    isShellBarOverlapped({
+      barRect: negLeftDock,
+      monitorId: "monitor-left",
+      focused: {
+        id: "left-small",
+        ownerId: "0_0_0",
+        exe: "app.exe",
+        class: "App",
+        monitor: "monitor-left",
+        rect: { left: -1920, top: 0, right: 0, bottom: 1080 },
+      },
+      interactables: [
+        {
+          id: "left-small",
+          monitor: "monitor-left",
+          isIconic: true,
+          rect: { left: -1920, top: 0, right: 0, bottom: 1080 },
+        },
+      ],
+      virtualDesktops: desktops,
+      widgetStatuses: APPS_MENU_STATUS,
+      selfWindowId: "dock-left",
+    }),
+    false,
+  );
+
+  // Modal owned by an inactive-workspace window must also NOT trigger overlap
+  assert.equal(
+    isShellBarOverlapped({
+      barRect: negLeftDock,
+      monitorId: "monitor-left",
+      focused: {
+        id: "modal-of-inactive",
+        ownerId: "left-inactive",
+        exe: "app.exe",
+        class: "#32770",
+        monitor: "monitor-left",
+        rect: { left: -800, top: 800, right: -200, bottom: 1070 },
+      },
+      interactables: [
+        {
+          id: "left-inactive",
+          monitor: "monitor-left",
+          isIconic: false,
+          rect: { left: -1920, top: 0, right: 0, bottom: 1080 },
+        },
+      ],
+      virtualDesktops: desktops,
+      widgetStatuses: APPS_MENU_STATUS,
+      selfWindowId: "dock-left",
+    }),
+    false,
+  );
+
+  // Untracked elevated window assigned to monitor-right whose rect spans onto monitor-left
+  assert.equal(
+    isShellBarOverlapped({
+      barRect: negLeftDock,
+      monitorId: "monitor-left",
+      focused: {
+        id: "elevated-cross",
+        ownerId: "0_0_0",
+        exe: "wt.exe",
+        class: "CASCADIA_HOSTING_WINDOW_CLASS",
+        monitor: "monitor-right",
+        rect: { left: -50, top: 100, right: 1000, bottom: 1050 },
+      },
+      interactables: [],
+      virtualDesktops: desktops,
+      widgetStatuses: APPS_MENU_STATUS,
+      selfWindowId: "dock-left",
+    }),
+    true,
+  );
+
+  // Far-monitor fullscreen does not hide monitor-left
+  assert.equal(
+    isMonitorFullscreen(
+      undefined,
+      { isFullscreened: true, monitor: "monitor-right" },
+      "monitor-left",
+    ),
+    false,
+  );
+
+  // Active non-minimized tracked window with cached rect === null must still fall back to focused.rect
+  assert.equal(
+    isShellBarOverlapped({
+      barRect: negLeftDock,
+      monitorId: "monitor-left",
+      focused: {
+        id: "left-null-rect",
+        ownerId: "0_0_0",
+        exe: "app.exe",
+        class: "App",
+        monitor: "monitor-left",
+        rect: { left: -900, top: 200, right: -100, bottom: 1060 },
+      },
+      interactables: [
+        {
+          id: "left-null-rect",
+          monitor: "monitor-left",
+          isIconic: false,
+          rect: null,
+        },
+      ],
+      virtualDesktops: {
+        monitors: {
+          "monitor-left": {
+            active_workspace: "l-active",
+            workspaces: [[{ id: "l-active", name: null, icon: null, wallpaper: null, windows: ["left-null-rect"] }]],
+          },
+        },
+        pinned: [],
+        switching: false,
+      },
+      widgetStatuses: APPS_MENU_STATUS,
+      selfWindowId: "dock-left",
+    }),
+    true,
+  );
+});
