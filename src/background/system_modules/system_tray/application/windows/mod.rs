@@ -7,6 +7,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use seelen_core::system_state::{SysTrayIcon, SystrayIconAction, WindowHandle};
@@ -20,7 +21,7 @@ use crate::{
     error::Result,
     platform::hook::{HookManager, WindowEvent},
     system_modules::system_tray::domain::{SystemTrayEvent, SystemTraySystem, TrayIconConfig},
-    utils::lock_free::SyncHashMap,
+    utils::lock_free::{SyncHashMap, TracedMutex},
     windows_api::WindowsApi,
 };
 
@@ -28,6 +29,9 @@ use self::{popup::PopupPlacement, tray_hook_loader::TrayHookLoader, tray_icon::S
 
 /// Settings Explorer keeps for the icons (Windows 11 only), read once to import them.
 const NOTIFY_ICON_SETTINGS: &str = "Control Panel\\NotifyIconSettings";
+/// Low-frequency fallback interval for full-table dead-icon pruning when incoming tray IPC events
+/// report no visible changes (e.g. apps polling `NIM_MODIFY` every second).
+const PRUNE_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 
 type EventCallback = Box<dyn Fn(SystemTrayEvent) + Send + Sync>;
 
@@ -45,6 +49,7 @@ impl SystemTraySystem for WindowsSystemTray {
                 owners: SyncHashMap::new(),
                 images: SyncHashMap::new(),
                 popup_placement: PopupPlacement::new(),
+                prune_gate: TrayPruneGate::new(PRUNE_FALLBACK_INTERVAL),
                 on_event: OnceLock::new(),
             }),
             _loader: None,
@@ -136,6 +141,7 @@ pub(super) struct TrayState {
     /// each `HICON` is converted and written only once.
     images: SyncHashMap<String, HashMap<isize, SavedIconImage>>,
     popup_placement: PopupPlacement,
+    prune_gate: TrayPruneGate,
     on_event: OnceLock<EventCallback>,
 }
 
@@ -151,17 +157,56 @@ impl TrayState {
         let owns_icon = self
             .icons
             .any(|(_, icon)| icon.window_handle.is_some_and(|w| w.handle == address));
-        if owns_icon && self.prune_dead_icons() {
-            self.notify_changed();
+        if owns_icon {
+            self.prune_gate.mark_pruned(Instant::now());
+            if self.prune_dead_icons() {
+                self.notify_changed();
+            }
         }
     }
 
     /// Handles a tray event reported by the hook.
     fn handle_event(&self, event: Win32TrayEvent) {
         let changed = self.process_event(event).is_some();
-        let pruned = self.prune_dead_icons();
+        let pruned = if self.prune_gate.should_prune(changed, Instant::now()) {
+            self.prune_dead_icons()
+        } else {
+            false
+        };
         if changed || pruned {
             self.notify_changed();
+        }
+    }
+}
+
+struct TrayPruneGate {
+    fallback_interval: Duration,
+    last_prune: TracedMutex<Option<Instant>>,
+}
+
+impl TrayPruneGate {
+    fn new(fallback_interval: Duration) -> Self {
+        Self {
+            fallback_interval,
+            last_prune: TracedMutex::new(None),
+        }
+    }
+
+    fn mark_pruned(&self, now: Instant) {
+        *self.last_prune.lock() = Some(now);
+    }
+
+    fn should_prune(&self, changed: bool, now: Instant) -> bool {
+        let mut last = self.last_prune.lock();
+        let due = match *last {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.fallback_interval,
+        };
+        if changed || due {
+            *last = Some(now);
+            true
+        } else {
+            false
         }
     }
 }
@@ -204,4 +249,35 @@ fn get_registry_ui_order() -> Result<Vec<String>> {
             u64::from_le_bytes(bytes).to_string()
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_prune_gate_throttles_identical_noop_bursts_and_allows_real_changes() {
+        let gate = TrayPruneGate::new(Duration::from_secs(30));
+        let start = Instant::now();
+
+        // Simulate 300 identical G HUB no-op updates (1 per second over 5 minutes).
+        let mut prunes = 0usize;
+        for sec in 0..300u64 {
+            if gate.should_prune(false, start + Duration::from_secs(sec)) {
+                prunes += 1;
+            }
+        }
+        // Only initial tick (0s) + every 30s fallback (30, 60, ..., 270) = 10 prunes instead of 300.
+        assert_eq!(prunes, 10);
+
+        // Real change prunes immediately even 1s after a fallback prune, and resets the clock.
+        assert!(gate.should_prune(true, start + Duration::from_secs(271)));
+        assert!(!gate.should_prune(false, start + Duration::from_secs(300)));
+        assert!(gate.should_prune(false, start + Duration::from_secs(301)));
+
+        // External prune (e.g. on_window_destroyed) resets the fallback clock too.
+        gate.mark_pruned(start + Duration::from_secs(310));
+        assert!(!gate.should_prune(false, start + Duration::from_secs(339)));
+        assert!(gate.should_prune(false, start + Duration::from_secs(340)));
+    }
 }

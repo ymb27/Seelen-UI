@@ -157,7 +157,7 @@ pub struct LiveWindowPreviewState {
     pub visible: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), derive(ts_rs::TS))]
 pub struct UserAppWindowColors {
     pub top: Vec<Color>,

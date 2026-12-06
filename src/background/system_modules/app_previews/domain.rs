@@ -119,6 +119,20 @@ pub fn sample_edge_colors(image: &RgbaImage) -> UserAppWindowColors {
 pub fn image_hash(image: &RgbaImage) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
+    image.width().hash(&mut hasher);
+    image.height().hash(&mut hasher);
     image.as_raw().hash(&mut hasher);
     format!("{:x}", hasher.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_hash_distinguishes_dimensions_with_identical_pixel_buffer() {
+        let wide = RgbaImage::from_raw(4, 1, vec![7; 16]).unwrap();
+        let tall = RgbaImage::from_raw(1, 4, vec![7; 16]).unwrap();
+        assert_ne!(image_hash(&wide), image_hash(&tall));
+    }
 }

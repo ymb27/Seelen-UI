@@ -102,10 +102,10 @@ impl AppPreviewsManager {
                         manager.register_window(hwnd);
                     }
                 }
-                UserAppWinEvent::Updated(_) => {}
+                UserAppWinEvent::Updated(_) | UserAppWinEvent::BatchUpdated => {}
                 UserAppWinEvent::Removed(hwnd) => {
-                    if let Some(entry) = manager.previews.remove(&hwnd) {
-                        Self::send(PreviewsEvent::Cleaned { hwnd: entry.hwnd });
+                    for event in remove_preview_entry(&manager.previews, hwnd) {
+                        Self::send(event);
                     }
                 }
             }
@@ -176,12 +176,7 @@ impl AppPreviewsManager {
     }
 
     fn capture(&self, hwnd: WindowHandle) -> Result<()> {
-        let Some((identity, previous_hash)) = self.previews.get(&hwnd, |entry| {
-            (
-                entry.hwnd,
-                entry.preview.as_ref().map(|preview| preview.hash.clone()),
-            )
-        }) else {
+        let Some(identity) = self.previews.get(&hwnd, |entry| entry.hwnd) else {
             return Ok(());
         };
         let Some(image) = self.platform.capture(hwnd)? else {
@@ -189,34 +184,9 @@ impl AppPreviewsManager {
         };
         log::trace!("captured window ({hwnd:x})");
 
-        let image = shrink_capture(image);
-        let colors = sample_edge_colors(&image);
-        let hash = image_hash(&image);
-
-        let preview = if previous_hash.as_deref() == Some(hash.as_str()) {
-            None
-        } else {
-            Some(encode_preview(image, hash)?)
-        };
-        let changed = preview.is_some();
-        let stored = self.previews.get(&hwnd, |entry| {
-            if entry.hwnd != identity {
-                return false;
-            }
-            if let Some(preview) = preview {
-                entry.preview = Some(preview);
-            }
-            entry.colors = Some(colors);
-            true
-        });
-        if stored != Some(true) {
-            return Ok(());
+        for event in apply_captured_image(&self.previews, hwnd, identity, image)? {
+            Self::send(event);
         }
-
-        if changed {
-            Self::send(PreviewsEvent::Captured { hwnd: identity });
-        }
-        Self::send(PreviewsEvent::ColorsUpdated { hwnd });
         Ok(())
     }
 
@@ -292,4 +262,178 @@ fn interactable_identities() -> HashMap<WindowHandle, WindowIdentity> {
         .map(|w| (w.id.handle, w.id))
         .into_iter()
         .collect()
+}
+
+fn apply_captured_image(
+    previews: &SyncHashMap<WindowHandle, PreviewEntry>,
+    hwnd: WindowHandle,
+    identity: WindowIdentity,
+    image: image::RgbaImage,
+) -> Result<Vec<PreviewsEvent>> {
+    let Some((previous_hash, has_colors)) = previews
+        .get(&hwnd, |entry| {
+            if entry.hwnd != identity {
+                return None;
+            }
+            Some((
+                entry.preview.as_ref().map(|preview| preview.hash.clone()),
+                entry.colors.is_some(),
+            ))
+        })
+        .flatten()
+    else {
+        return Ok(Vec::new());
+    };
+
+    let image = shrink_capture(image);
+    let hash = image_hash(&image);
+    let hash_matches = previous_hash.as_deref() == Some(hash.as_str());
+    if hash_matches && has_colors {
+        return Ok(Vec::new());
+    }
+
+    let colors = sample_edge_colors(&image);
+    let preview = if hash_matches {
+        None
+    } else {
+        Some(encode_preview(image, hash)?)
+    };
+    let preview_changed = preview.is_some();
+    let stored = previews
+        .get(&hwnd, |entry| {
+            if entry.hwnd != identity {
+                return None;
+            }
+            if let Some(preview) = preview {
+                entry.preview = Some(preview);
+            }
+            let colors_changed = entry.colors.as_ref() != Some(&colors);
+            if colors_changed {
+                entry.colors = Some(colors);
+            }
+            Some(colors_changed)
+        })
+        .flatten();
+    let Some(colors_changed) = stored else {
+        return Ok(Vec::new());
+    };
+
+    let mut events = Vec::new();
+    if preview_changed {
+        events.push(PreviewsEvent::Captured { hwnd: identity });
+    }
+    if colors_changed {
+        events.push(PreviewsEvent::ColorsUpdated { hwnd });
+    }
+    Ok(events)
+}
+
+fn remove_preview_entry(
+    previews: &SyncHashMap<WindowHandle, PreviewEntry>,
+    hwnd: WindowHandle,
+) -> Vec<PreviewsEvent> {
+    let Some(entry) = previews.remove(&hwnd) else {
+        return Vec::new();
+    };
+    let mut events = vec![PreviewsEvent::Cleaned { hwnd: entry.hwnd }];
+    if entry.colors.is_some() {
+        events.push(PreviewsEvent::ColorsUpdated { hwnd });
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    fn insert_entry(previews: &SyncHashMap<WindowHandle, PreviewEntry>, identity: WindowIdentity) {
+        previews.upsert(
+            identity.handle,
+            PreviewEntry {
+                hwnd: identity,
+                preview: None,
+                colors: None,
+                capture: debounce(|_| {}, CAPTURE_DEBOUNCE),
+                requested: None,
+            },
+        );
+    }
+
+    fn solid_image(color: [u8; 4]) -> RgbaImage {
+        RgbaImage::from_pixel(16, 16, Rgba(color))
+    }
+
+    #[test]
+    fn capture_emits_events_only_on_actual_preview_or_color_changes_and_verifies_identity() {
+        let previews = SyncHashMap::new();
+        let id1 = WindowIdentity {
+            handle: 0xA101,
+            pid: 1,
+            process_created_at: 10,
+        };
+        insert_entry(&previews, id1);
+
+        // First capture emits both Captured and ColorsUpdated.
+        let first =
+            apply_captured_image(&previews, id1.handle, id1, solid_image([10, 20, 30, 255]))
+                .unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(matches!(first[0], PreviewsEvent::Captured { hwnd } if hwnd == id1));
+        assert!(matches!(first[1], PreviewsEvent::ColorsUpdated { hwnd } if hwnd == id1.handle));
+
+        // Identical frame emits zero events.
+        let same = apply_captured_image(&previews, id1.handle, id1, solid_image([10, 20, 30, 255]))
+            .unwrap();
+        assert!(same.is_empty());
+
+        // Inner pixel change with identical edge colors emits Captured only (no ColorsUpdated).
+        let mut inner_changed = solid_image([10, 20, 30, 255]);
+        inner_changed.put_pixel(8, 8, Rgba([200, 200, 200, 255]));
+        let only_preview = apply_captured_image(&previews, id1.handle, id1, inner_changed).unwrap();
+        assert_eq!(only_preview.len(), 1);
+        assert!(matches!(only_preview[0], PreviewsEvent::Captured { hwnd } if hwnd == id1));
+
+        // Edge color change emits both Captured and ColorsUpdated.
+        let edge_changed =
+            apply_captured_image(&previews, id1.handle, id1, solid_image([200, 10, 10, 255]))
+                .unwrap();
+        assert_eq!(edge_changed.len(), 2);
+        assert!(matches!(edge_changed[0], PreviewsEvent::Captured { hwnd } if hwnd == id1));
+        assert!(
+            matches!(edge_changed[1], PreviewsEvent::ColorsUpdated { hwnd } if hwnd == id1.handle)
+        );
+
+        // Stale identity targeting a reused HWND emits nothing.
+        let stale = WindowIdentity {
+            handle: id1.handle,
+            pid: 99,
+            process_created_at: 99,
+        };
+        let ignored =
+            apply_captured_image(&previews, id1.handle, stale, solid_image([0, 0, 0, 255]))
+                .unwrap();
+        assert!(ignored.is_empty());
+
+        // Cleaning a window that had colors emits both Cleaned and ColorsUpdated.
+        let cleaned_with_colors = remove_preview_entry(&previews, id1.handle);
+        assert_eq!(cleaned_with_colors.len(), 2);
+        assert!(matches!(cleaned_with_colors[0], PreviewsEvent::Cleaned { hwnd } if hwnd == id1));
+        assert!(
+            matches!(cleaned_with_colors[1], PreviewsEvent::ColorsUpdated { hwnd } if hwnd == id1.handle)
+        );
+
+        // Cleaning a window without colors emits Cleaned only.
+        let id2 = WindowIdentity {
+            handle: 0xA102,
+            pid: 2,
+            process_created_at: 20,
+        };
+        insert_entry(&previews, id2);
+        let cleaned_without_colors = remove_preview_entry(&previews, id2.handle);
+        assert_eq!(cleaned_without_colors.len(), 1);
+        assert!(
+            matches!(cleaned_without_colors[0], PreviewsEvent::Cleaned { hwnd } if hwnd == id2)
+        );
+    }
 }

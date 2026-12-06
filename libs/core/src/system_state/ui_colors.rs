@@ -51,7 +51,7 @@ impl UIColors {
 }
 
 /// since v2.2.0 this should be used to handle every used color in the app
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "salvo", derive(salvo::oapi::ToSchema))]
 #[cfg_attr(
     all(feature = "gen-binds", not(feature = "salvo")),

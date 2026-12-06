@@ -194,19 +194,11 @@ impl UserAppsManager {
     }
 
     fn refresh_badge_values(&self) {
-        let mut updated = Vec::new();
-        self.interactable_windows.for_each(|w| {
-            let value = w
-                .umid
-                .as_deref()
-                .and_then(|umid| self.platform.badge_value(umid));
-            if w.badge_value != value {
-                w.badge_value = value;
-                updated.push(w.id.handle);
-            }
+        let changed = apply_badge_refresh(&self.interactable_windows, |umid| {
+            self.platform.badge_value(umid)
         });
-        for hwnd in updated {
-            Self::send(UserAppWinEvent::Updated(hwnd));
+        if changed {
+            Self::send(UserAppWinEvent::BatchUpdated);
         }
     }
 
@@ -227,9 +219,78 @@ impl UserAppsManager {
     }
 }
 
+fn apply_badge_refresh(
+    windows: &SyncVec<UserAppWindow>,
+    mut lookup: impl FnMut(&str) -> Option<seelen_core::system_state::BadgeValue>,
+) -> bool {
+    let mut changed = false;
+    windows.for_each(|w| {
+        let value = w.umid.as_deref().and_then(&mut lookup);
+        if w.badge_value != value {
+            w.badge_value = value;
+            changed = true;
+        }
+    });
+    changed
+}
+
 fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seelen_core::system_state::{BadgeValue, ProcessInformation, WindowIdentity};
+
+    fn make_window(handle: WindowHandle, umid: Option<&str>) -> UserAppWindow {
+        let id = WindowIdentity::from_handle(handle);
+        UserAppWindow {
+            id,
+            #[allow(deprecated)]
+            hwnd: id,
+            monitor: "mon-1".into(),
+            title: "App".into(),
+            app_name: "App".into(),
+            is_zoomed: false,
+            is_iconic: false,
+            is_fullscreen: false,
+            umid: umid.map(str::to_string),
+            process: ProcessInformation { id: 1, path: None },
+            prevent_pinning: false,
+            relaunch: None,
+            rect: None,
+            last_foreground_at: 0,
+            attention: WindowAttention::None,
+            badge_icon_path: None,
+            badge_updated_at: 0,
+            badge_value: None,
+        }
+    }
+
+    #[test]
+    fn badge_refresh_reports_single_change_for_batch_and_false_when_unchanged() {
+        let windows = SyncVec::new();
+        windows.replace(
+            (1..=5)
+                .map(|i| make_window(i, Some("Vendor.Chat")))
+                .collect(),
+        );
+
+        // 0 changes when no badge exists
+        assert!(!apply_badge_refresh(&windows, |_| None));
+
+        // 5 windows updated in one batch -> single true signal
+        assert!(apply_badge_refresh(&windows, |_| Some(BadgeValue::Count(
+            3
+        ))));
+
+        // Repeating the same badge value produces no redundant broadcast
+        assert!(!apply_badge_refresh(&windows, |_| Some(BadgeValue::Count(
+            3
+        ))));
+    }
 }

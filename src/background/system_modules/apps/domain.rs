@@ -98,5 +98,6 @@ pub enum WindowChange {
 pub enum UserAppWinEvent {
     Added(WindowHandle),
     Updated(WindowHandle),
+    BatchUpdated,
     Removed(WindowHandle),
 }
