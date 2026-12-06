@@ -5,7 +5,7 @@ mod application;
 pub mod cli;
 mod domain;
 
-use std::sync::Once;
+use std::sync::{LazyLock, Once};
 
 use seelen_core::{
     handlers::SeelenEvent,
@@ -31,16 +31,16 @@ pub use self::{
 
 fn get_vd_manager() -> &'static VdManager {
     static TAURI_EVENT_REGISTRATION: Once = Once::new();
+    static PUBLISHER: LazyLock<domain::SnapshotPublisher> =
+        LazyLock::new(domain::SnapshotPublisher::new);
     TAURI_EVENT_REGISTRATION.call_once(|| {
         VdManager::subscribe(|event| {
-            // As switching is atomic operation the data was send via the event to avoid waiting for switch end.
-            if let VirtualDesktopEvent::SwitchingDesktop(payload) = event {
-                emit_to_webviews(SeelenEvent::VirtualDesktopsChanged, payload);
-                return;
-            }
-
-            let payload: VirtualDesktops = VdManager::instance().into();
-            emit_to_webviews(SeelenEvent::VirtualDesktopsChanged, payload);
+            let (version, payload) = event
+                .snapshot()
+                .unwrap_or_else(|| VdManager::instance().snapshot_with_version());
+            PUBLISHER.publish(version, payload, |snapshot| {
+                emit_to_webviews(SeelenEvent::VirtualDesktopsChanged, snapshot);
+            });
         });
     });
 

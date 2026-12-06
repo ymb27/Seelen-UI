@@ -59,10 +59,10 @@ impl WorkspaceWallpapersManager {
         // Keep the native wallpaper in sync with the primary monitor's active workspace
         super::VdManager::subscribe(|event| match event {
             VirtualDesktopEvent::DesktopChanged { .. }
-            | VirtualDesktopEvent::SwitchingFinished
+            | VirtualDesktopEvent::SwitchingFinished { .. }
             | VirtualDesktopEvent::StateChanged
             | VirtualDesktopEvent::DesktopCreated(_)
-            | VirtualDesktopEvent::DesktopDestroyed(_) => super::native_wallpaper::sync(),
+            | VirtualDesktopEvent::DesktopDestroyed { .. } => super::native_wallpaper::sync(),
             _ => {}
         });
         MonitorManager::subscribe(|_| super::native_wallpaper::sync());
@@ -213,9 +213,13 @@ impl WorkspaceWallpapersManager {
 
     /// Update wallpaper IDs in all workspaces (internal method with manager reference)
     pub(super) fn update_workspace_wallpapers_internal(vd_manager: &super::VdManager) {
-        vd_manager.monitors.for_each(|(monitor_id, monitor)| {
-            monitor
-                .set_wallpapers(|workspace| Self::get_current_wallpaper(monitor_id, &workspace.id));
+        vd_manager.monitors.with_lock(|monitors| {
+            for (monitor_id, monitor) in monitors.iter_mut() {
+                monitor.set_wallpapers(|workspace| {
+                    Self::get_current_wallpaper(monitor_id, &workspace.id)
+                });
+            }
+            vd_manager.bump_state_version();
         });
     }
 

@@ -195,7 +195,9 @@ impl WindowManagerV2 {
                     TwmState::send(TwmStateEvent::Changed);
                 }
             }
-            VirtualDesktopEvent::WindowMoved { window, desktop } => {
+            VirtualDesktopEvent::WindowMoved {
+                window, desktop, ..
+            } => {
                 let window = &Window::from(window);
                 if state.is_managed(window) {
                     state.remove(window);
@@ -203,7 +205,9 @@ impl WindowManagerV2 {
                     TwmState::send(TwmStateEvent::Changed);
                 }
             }
-            VirtualDesktopEvent::DesktopDestroyed(workspace_id) => {
+            VirtualDesktopEvent::DesktopDestroyed {
+                id: workspace_id, ..
+            } => {
                 // its windows were already moved out via WindowMoved events
                 state.remove_workspace(&workspace_id);
                 TwmState::send(TwmStateEvent::Changed);

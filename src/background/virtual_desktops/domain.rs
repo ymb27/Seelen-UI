@@ -5,17 +5,31 @@ use seelen_core::{
     system_state::{MonitorId, WindowHandle},
 };
 
+use crate::utils::lock_free::TracedMutex;
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum VirtualDesktopEvent {
     DesktopCreated(WorkspaceId),
-    DesktopDestroyed(WorkspaceId),
-    SwitchingDesktop(VirtualDesktops),
+    DesktopDestroyed {
+        id: WorkspaceId,
+        snapshot: VirtualDesktops,
+        version: u64,
+    },
+    SwitchingDesktop {
+        snapshot: VirtualDesktops,
+        version: u64,
+    },
     /// Emitted once the workspace switch (and its settle grace period) is fully done.
-    SwitchingFinished,
+    SwitchingFinished {
+        snapshot: VirtualDesktops,
+        version: u64,
+    },
     DesktopChanged {
         monitor: MonitorId,
         workspace: WorkspaceId,
+        snapshot: VirtualDesktops,
+        version: u64,
     },
     /// Emitted when the virtual desktops state changes (e.g., wallpapers updated)
     StateChanged,
@@ -33,6 +47,8 @@ pub enum VirtualDesktopEvent {
     WindowMoved {
         window: WindowHandle,
         desktop: WorkspaceId,
+        snapshot: VirtualDesktops,
+        version: u64,
     },
     WindowRemoved {
         window: WindowHandle,
@@ -45,6 +61,55 @@ pub enum VirtualDesktopEvent {
     WindowUnminimizedByUser {
         window: WindowHandle,
     },
+}
+
+impl VirtualDesktopEvent {
+    /// Returns the commit-time `(version, snapshot)` carried by executor-ordered events so
+    /// webviews receive monotonic updates and stale snapshots can be dropped cleanly.
+    pub fn snapshot(&self) -> Option<(u64, VirtualDesktops)> {
+        match self {
+            Self::SwitchingDesktop { snapshot, version }
+            | Self::SwitchingFinished { snapshot, version }
+            | Self::DesktopChanged {
+                snapshot, version, ..
+            }
+            | Self::WindowMoved {
+                snapshot, version, ..
+            }
+            | Self::DesktopDestroyed {
+                snapshot, version, ..
+            } => Some((*version, snapshot.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Serializes webview snapshot publishing and drops any stale snapshot whose state version is
+/// older than a version already emitted (e.g. an in-flight `WindowMoved` finishing after a newer
+/// `rename_desktop` already published its updated name).
+pub struct SnapshotPublisher {
+    last_version: TracedMutex<u64>,
+}
+
+impl SnapshotPublisher {
+    pub fn new() -> Self {
+        Self {
+            last_version: TracedMutex::new(0),
+        }
+    }
+
+    pub fn publish<F>(&self, version: u64, snapshot: VirtualDesktops, emit: F) -> bool
+    where
+        F: FnOnce(VirtualDesktops),
+    {
+        let mut last = self.last_version.lock();
+        if version <= *last {
+            return false;
+        }
+        *last = version;
+        emit(snapshot);
+        true
+    }
 }
 
 /// Builds the lookup indexes (workspace -> monitor, window -> workspace) of the given monitors.

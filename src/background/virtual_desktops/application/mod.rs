@@ -3,8 +3,11 @@ mod storage;
 mod wallpapers;
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicU32, AtomicU64, Ordering},
+};
+use std::time::Duration;
 
 use seelen_core::state::{DesktopWorkspace, VirtualDesktopMonitor, VirtualDesktops, WorkspaceId};
 use seelen_core::system_state::{MonitorId, WindowHandle, WindowIdentity};
@@ -16,6 +19,7 @@ use crate::platform::window::{Window, WindowState};
 use crate::system_modules::apps::{UserAppWinEvent, UserAppsManager};
 use crate::system_modules::monitors::{MonitorManager, MonitorManagerEvent};
 use crate::utils::lock_free::{SyncHashMap, SyncVec};
+use crate::utils::spawn_named_thread;
 
 use super::domain::{VirtualDesktopEvent, get_indexes};
 
@@ -54,6 +58,14 @@ pub struct VdManager {
     /// concurrent switches (e.g. on different monitors) don't race: the last
     /// one to finish is the only one allowed to clear the "switching" state.
     switching: AtomicU32,
+    /// Monotonic state commit version updated under the `monitors` lock so out-of-order
+    /// executor-carried snapshots can never overwrite newer direct mutations (e.g. rename).
+    state_version: AtomicU64,
+    /// Dedicated FIFO executor for external window show/hide/focus calls so `monitors` is never
+    /// held across Win32 or service calls.
+    executor: VdWindowExecutor,
+    /// Event sink used for `SwitchingFinished` (defaults to `VdManager::send`; injectable in tests).
+    on_event: Arc<dyn Fn(VirtualDesktopEvent) + Send + Sync>,
 }
 
 event_manager!(VdManager, VirtualDesktopEvent);
@@ -61,6 +73,68 @@ event_manager!(VdManager, VirtualDesktopEvent);
 impl VdManager {
     pub fn instance() -> &'static Self {
         &WORKSPACES_MANAGER
+    }
+
+    pub(super) fn from_state_with_executor(
+        value: VirtualDesktops,
+        executor: VdWindowExecutor,
+    ) -> Self {
+        Self::from_state_with_executor_and_events(value, executor, Arc::new(VdManager::send))
+    }
+
+    fn from_state_with_executor_and_events(
+        value: VirtualDesktops,
+        executor: VdWindowExecutor,
+        on_event: Arc<dyn Fn(VirtualDesktopEvent) + Send + Sync>,
+    ) -> Self {
+        let (workspace_index, window_index) = get_indexes(&value.monitors);
+        Self {
+            monitors: SyncHashMap::from(value.monitors),
+            pinned: SyncVec::from(value.pinned),
+            switching: AtomicU32::new(0),
+            state_version: AtomicU64::new(1),
+            workspace_index: SyncHashMap::from(workspace_index),
+            window_index: SyncHashMap::from(window_index),
+            executor,
+            on_event,
+        }
+    }
+
+    fn finish_switching(&self) -> Option<VirtualDesktopEvent> {
+        self.monitors.with_lock(|monitors| {
+            // Only the switch that brings the counter back to 0 is done switching;
+            // running `fetch_sub` under `monitors` serializes it with `switch_to_id`
+            // and gives `SwitchingFinished` a strictly newer version than any in-flight
+            // snapshot captured while `switching == true`.
+            if self.switching.fetch_sub(1, Ordering::SeqCst) == 1 {
+                let version = self.bump_state_version();
+                let snapshot = VirtualDesktops {
+                    monitors: monitors.clone(),
+                    pinned: self.pinned.to_vec(),
+                    switching: false,
+                };
+                Some(VirtualDesktopEvent::SwitchingFinished { snapshot, version })
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn bump_state_version(&self) -> u64 {
+        self.state_version.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn snapshot_with_version(&self) -> (u64, VirtualDesktops) {
+        self.monitors.with_lock(|monitors| {
+            (
+                self.state_version.load(Ordering::SeqCst),
+                VirtualDesktops {
+                    monitors: monitors.clone(),
+                    pinned: self.pinned.to_vec(),
+                    switching: self.switching.load(Ordering::SeqCst) > 0,
+                },
+            )
+        })
     }
 
     fn create() -> Self {
@@ -99,22 +173,51 @@ impl VdManager {
         );
         self.rebuild_indexes();
 
-        // restore workspaces state
+        // restore workspaces state outside the monitors lock so Win32/service calls never block it
+        let mut init_plans = Vec::new();
         self.monitors.for_each(|(_, monitor)| {
             for row in monitor.workspaces.rows() {
                 for workspace in row {
                     if &workspace.id == monitor.active_workspace_id() {
-                        workspace.restore();
+                        init_plans.push(WorkspaceTransitionPlan {
+                            hide: Vec::new(),
+                            force_hide: false,
+                            restore: workspace.windows.clone(),
+                            focus_last: true,
+                        });
                     } else {
                         // allow resume workspaces correctly on change
                         for id in &workspace.windows {
                             let _ = MINIMIZED_BY_WORKSPACES.insert_sync(id.handle);
                         }
-                        workspace.hide(true);
+                        init_plans.push(WorkspaceTransitionPlan {
+                            hide: workspace.windows.clone(),
+                            force_hide: true,
+                            restore: Vec::new(),
+                            focus_last: false,
+                        });
                     }
                 }
             }
         });
+        for plan in init_plans {
+            match self.executor.enqueue(plan, Vec::new(), Vec::new()) {
+                Ok(done_rx) => {
+                    if done_rx.recv().is_err() {
+                        log::error!(
+                            "Virtual desktop window executor terminated during startup initialization; continuing in degraded mode"
+                        );
+                        break;
+                    }
+                }
+                Err(err) => {
+                    log::error!(
+                        "Failed to enqueue initial workspace visibility plan: {err}; continuing in degraded mode"
+                    );
+                    break;
+                }
+            }
+        }
 
         // create monitors
         for id in MonitorManager::instance().get_cached_ids() {
@@ -138,11 +241,15 @@ impl VdManager {
 
         MonitorManager::subscribe(|e| match e {
             MonitorManagerEvent::ViewAdded { id: monitor_id } => {
-                Self::instance().monitors.get_or_insert(
-                    monitor_id,
-                    VirtualDesktopMonitor::create,
-                    |_| {},
-                );
+                let manager = Self::instance();
+                manager.monitors.with_lock(|monitors| {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        monitors.entry(monitor_id)
+                    {
+                        slot.insert(VirtualDesktopMonitor::create());
+                        manager.bump_state_version();
+                    }
+                });
             }
             MonitorManagerEvent::ViewRemoved { .. } => {
                 // Todo: move windows to another monitor, this is probably already done by windows events btw.
@@ -241,6 +348,7 @@ impl VdManager {
                 // As fallback we gonna add the window to the pinned list.
                 // If getting monitor id continues to fail, this won't be able to be unpinned.
                 self.pinned.push(identity);
+                self.bump_state_version();
                 return None;
             };
 
@@ -256,6 +364,7 @@ impl VdManager {
             self.workspace_index
                 .upsert(workspace_id.clone(), monitor_id);
             self.window_index.upsert(window_id, workspace_id.clone());
+            self.bump_state_version();
             Some(workspace_id)
         });
 
@@ -285,6 +394,9 @@ impl VdManager {
                     }
                 }
             }
+            if was_tracked {
+                self.bump_state_version();
+            }
             was_tracked
         });
 
@@ -296,56 +408,100 @@ impl VdManager {
 
     /// Switch to a workspace by ID, the owning monitor is resolved from the workspace index
     pub fn switch_to_id(&self, workspace_id: &WorkspaceId) -> Result<()> {
+        self.switch_to_id_with_delay(workspace_id, Duration::from_millis(300))
+    }
+
+    fn switch_to_id_with_delay(
+        &self,
+        workspace_id: &WorkspaceId,
+        settle_delay: Duration,
+    ) -> Result<()> {
         let monitor_id = self
             .get_monitor_of_workspace(workspace_id)
             .ok_or("Workspace not found")?;
 
-        let switched = self.monitors.with_lock(|monitors| -> Result<bool> {
-            {
-                let monitor = monitors.get(&monitor_id).ok_or("Monitor not found")?;
-                if monitor.active_workspace_id() == workspace_id {
-                    log::trace!("Already on workspace {workspace_id} on monitor {monitor_id}");
-                    return Ok(false);
-                }
+        let (done_rx, did_switch) = self.monitors.with_lock(|monitors| -> Result<_> {
+            let monitor = monitors.get(&monitor_id).ok_or("Monitor not found")?;
+            if monitor.active_workspace_id() == workspace_id {
+                log::trace!("Already on workspace {workspace_id} on monitor {monitor_id}");
+                // Fence behind any in-flight FIFO job targeting this workspace so callers don't
+                // observe completion before the prior hide/restore has finished (or silently miss
+                // an executor failure).
+                let done_rx = self.executor.enqueue(
+                    WorkspaceTransitionPlan::default(),
+                    Vec::new(),
+                    Vec::new(),
+                )?;
+                return Ok((done_rx, false));
+            }
+            if !monitor.workspaces.contains(workspace_id) {
+                return Err("Workspace not found in monitor".into());
             }
 
-            // snapshot of the state before switching, sent along the switching event
-            let snapshot = monitors.clone();
+            let pre_monitors = monitors.clone();
+            let mut post_monitors = monitors.clone();
+            post_monitors
+                .get_mut(&monitor_id)
+                .ok_or("Monitor not found")?
+                .set_active_workspace(workspace_id)?;
 
-            let monitor = monitors.get_mut(&monitor_id).ok_or("Monitor not found")?;
             let previous_id = monitor.active_workspace_id().clone();
-            // Set the new active workspace before any side effect, so if it fails
-            // (e.g. destroyed meanwhile) nothing got hidden and `switching` is untouched.
-            monitor.set_active_workspace(workspace_id)?;
+            let hide = monitor
+                .workspaces
+                .get_by_id(&previous_id)
+                .map(|w| w.windows.clone())
+                .unwrap_or_default();
+            let restore = monitor
+                .workspaces
+                .get_by_id(workspace_id)
+                .map(|w| w.windows.clone())
+                .unwrap_or_default();
+            let pinned = self.pinned.to_vec();
 
-            self.switching.fetch_add(1, Ordering::SeqCst);
-            Self::send(VirtualDesktopEvent::SwitchingDesktop(VirtualDesktops {
-                monitors: snapshot,
-                pinned: self.pinned.to_vec(),
-                switching: true,
-            }));
-
-            if let Some(previous) = monitor.workspaces.get_by_id(&previous_id) {
-                previous.hide(false);
-            }
-            monitor.active_workspace().restore();
-
-            log::trace!("Switched to workspace {workspace_id} on monitor {monitor_id}");
-            Self::send(VirtualDesktopEvent::DesktopChanged {
+            let pre_version = self.state_version.load(Ordering::SeqCst) + 1;
+            let post_version = pre_version + 1;
+            let pre_events = vec![VirtualDesktopEvent::SwitchingDesktop {
+                snapshot: VirtualDesktops {
+                    monitors: pre_monitors,
+                    pinned: pinned.clone(),
+                    switching: true,
+                },
+                version: pre_version,
+            }];
+            let post_events = vec![VirtualDesktopEvent::DesktopChanged {
                 monitor: monitor_id.clone(),
                 workspace: workspace_id.clone(),
-            });
-            Ok(true)
+                snapshot: VirtualDesktops {
+                    monitors: post_monitors.clone(),
+                    pinned,
+                    switching: true,
+                },
+                version: post_version,
+            }];
+            let plan = WorkspaceTransitionPlan {
+                hide,
+                force_hide: false,
+                restore,
+                focus_last: true,
+            };
+
+            // Enqueue non-blockingly under the lock before committing state so FIFO execution
+            // order matches commit order and a disconnected executor never leaves partial state.
+            let done_rx = self.executor.enqueue(plan, pre_events, post_events)?;
+
+            *monitors = post_monitors;
+            self.state_version.store(post_version, Ordering::SeqCst);
+            self.switching.fetch_add(1, Ordering::SeqCst);
+            log::trace!("Switched to workspace {workspace_id} on monitor {monitor_id}");
+            Ok((done_rx, true))
         })?;
 
-        if switched {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            // Only the switch that brings the counter back to 0 is done switching;
-            // if it's still > 0, another concurrent switch is still in flight and
-            // the "switching" state must remain true.
-            if self.switching.fetch_sub(1, Ordering::SeqCst) == 1 {
-                Self::send(VirtualDesktopEvent::SwitchingFinished);
-            }
+        let _guard = did_switch.then(|| SwitchingGuard::new(self));
+        done_rx
+            .recv()
+            .map_err(|_| "Virtual desktop window executor terminated unexpectedly")?;
+        if did_switch && !settle_delay.is_zero() {
+            std::thread::sleep(settle_delay);
         }
 
         Ok(())
@@ -358,18 +514,23 @@ impl VdManager {
             return Ok(());
         };
 
-        // The whole move is done under the monitors lock, so it can't interleave with
-        // other add/remove/send_to and leave the window on none or two workspaces.
-        let moved = self.monitors.with_lock(|monitors| -> Result<bool> {
+        // The whole state move is done under the monitors lock, while any external minimize runs
+        // on the FIFO executor after the lock is released.
+        let queued = self.monitors.with_lock(|monitors| -> Result<Option<_>> {
             // Only move windows that are already tracked on a workspace; non-interactable windows
             // don't belong to any workspace and pinned windows are not affected by workspaces,
             // so neither should be added to one by being "moved".
             let Some(current_workspace_id) = self.get_workspace_of_window(window_id) else {
-                return Ok(false);
+                return Ok(None);
             };
 
             if &current_workspace_id == workspace_id {
-                return Ok(false);
+                let done_rx = self.executor.enqueue(
+                    WorkspaceTransitionPlan::default(),
+                    Vec::new(),
+                    Vec::new(),
+                )?;
+                return Ok(Some(done_rx));
             }
 
             let target_monitor = monitors.get(&monitor_id).ok_or("Monitor not found")?;
@@ -378,43 +539,62 @@ impl VdManager {
             }
             let is_target_active = target_monitor.active_workspace_id() == workspace_id;
 
-            // Remove window from current workspace
-            let mut identity = None;
-            for monitor in monitors.values_mut() {
+            let existing_identity = monitors
+                .values()
+                .flat_map(|m| m.workspaces.rows().iter().flatten())
+                .find_map(|ws| ws.windows.iter().find(|w| w.handle == window_id).copied());
+            let identity = existing_identity.unwrap_or_else(|| window.id());
+
+            let mut next_monitors = monitors.clone();
+            for monitor in next_monitors.values_mut() {
                 for row in monitor.workspaces.rows_mut() {
                     for workspace in row {
-                        identity = workspace.remove(window_id).or(identity);
+                        workspace.remove(window_id);
                     }
                 }
             }
-            // not expected, but as before the window still ends on the target workspace
-            let identity = identity.unwrap_or_else(|| window.id());
-
-            // Add window to target workspace, existence validated above
-            if let Some(target_workspace) = monitors
+            if let Some(target_workspace) = next_monitors
                 .get_mut(&monitor_id)
                 .and_then(|m| m.workspaces.get_by_id_mut(workspace_id))
             {
                 target_workspace.windows.push(identity);
             }
-            self.window_index.upsert(window_id, workspace_id.clone());
 
-            // Hide window if target workspace is not active
-            if !is_target_active {
-                // Mark before minimizing, so the SystemMinimizeStart handlers (e.g. TWM)
-                // already see it as hidden by the workspace and not by the user.
-                let _ = MINIMIZED_BY_WORKSPACES.insert_sync(window_id);
-                window.set_state(WindowState::Minimized).ok();
-            }
-
-            Ok(true)
-        })?;
-
-        if moved {
-            Self::send(VirtualDesktopEvent::WindowMoved {
+            let plan = if is_target_active {
+                WorkspaceTransitionPlan::default()
+            } else {
+                WorkspaceTransitionPlan {
+                    hide: vec![identity],
+                    force_hide: false,
+                    restore: Vec::new(),
+                    focus_last: false,
+                }
+            };
+            let post_version = self.state_version.load(Ordering::SeqCst) + 1;
+            let post_events = vec![VirtualDesktopEvent::WindowMoved {
                 window: window_id,
                 desktop: workspace_id.clone(),
-            });
+                snapshot: VirtualDesktops {
+                    monitors: next_monitors.clone(),
+                    pinned: self.pinned.to_vec(),
+                    switching: self.switching.load(Ordering::SeqCst) > 0,
+                },
+                version: post_version,
+            }];
+            let done_rx = self.executor.enqueue(plan, Vec::new(), post_events)?;
+
+            // Commit the validated state mutation
+            *monitors = next_monitors;
+            self.state_version.store(post_version, Ordering::SeqCst);
+            self.window_index.upsert(window_id, workspace_id.clone());
+
+            Ok(Some(done_rx))
+        })?;
+
+        if let Some(done_rx) = queued {
+            done_rx
+                .recv()
+                .map_err(|_| "Virtual desktop window executor terminated unexpectedly")?;
         }
         Ok(())
     }
@@ -434,6 +614,7 @@ impl VdManager {
                     self.workspace_index
                         .upsert(workspace.id.clone(), monitor_id.clone());
                 }
+                self.bump_state_version();
                 workspace_id
             })
             .ok_or("Monitor not found")?;
@@ -450,62 +631,101 @@ impl VdManager {
         let monitor_id = self
             .get_monitor_of_workspace(workspace_id)
             .ok_or("Workspace not found")?;
-        let (removed_ids, moved_windows, new_active) =
-            self.monitors.with_lock(|monitors| -> Result<_> {
-                let monitor = monitors.get_mut(&monitor_id).ok_or("Monitor not found")?;
-                let previous_active = monitor.active_workspace_id().clone();
-                let before: Vec<(WorkspaceId, Vec<WindowIdentity>)> = monitor
-                    .workspaces
-                    .rows()
-                    .iter()
-                    .flatten()
-                    .map(|w| (w.id.clone(), w.windows.clone()))
-                    .collect();
+        let done_rx = self.monitors.with_lock(|monitors| -> Result<_> {
+            let current_monitor = monitors.get(&monitor_id).ok_or("Monitor not found")?;
+            let previous_active = current_monitor.active_workspace_id().clone();
+            let before: Vec<(WorkspaceId, Vec<WindowIdentity>)> = current_monitor
+                .workspaces
+                .rows()
+                .iter()
+                .flatten()
+                .map(|w| (w.id.clone(), w.windows.clone()))
+                .collect();
 
-                // Removing a column drops that column on every row, so more than one
-                // workspace (maybe the active one) can go away; their windows are moved
-                // to a sibling workspace.
-                monitor.remove_workspace(workspace_id)?;
+            // Mutate a clone first so executor disconnect or validation errors never leave partial state.
+            let mut next_monitor = current_monitor.clone();
+            next_monitor.remove_workspace(workspace_id)?;
 
-                let mut removed_ids = Vec::new();
-                let mut moved_windows = Vec::new();
-                for (id, windows) in before {
-                    if monitor.workspaces.contains(&id) {
-                        continue;
-                    }
-                    for window in windows {
-                        if let Some(target) = monitor.workspaces.get_by_window_id(window.handle) {
-                            moved_windows.push((window.handle, target.id.clone()));
-                        }
-                    }
-                    removed_ids.push(id);
+            let mut removed_ids = Vec::new();
+            let mut moved_windows = Vec::new();
+            for (id, windows) in before {
+                if next_monitor.workspaces.contains(&id) {
+                    continue;
                 }
+                for window in windows {
+                    if let Some(target) = next_monitor.workspaces.get_by_window_id(window.handle) {
+                        moved_windows.push((window.handle, target.id.clone()));
+                    }
+                }
+                removed_ids.push(id);
+            }
 
-                let active = monitor.active_workspace();
+            let (active_id, active_changed, restore) = {
+                let active = next_monitor.active_workspace();
                 let active_changed = active.id != previous_active;
-                // Windows that landed on the active workspace coming from a hidden one
-                // are still minimized, and if the active changed its own windows too.
-                if active_changed || moved_windows.iter().any(|(_, target)| target == &active.id) {
-                    active.restore();
-                }
+                let restore = if active_changed
+                    || moved_windows.iter().any(|(_, target)| target == &active.id)
+                {
+                    active.windows.clone()
+                } else {
+                    Vec::new()
+                };
+                (active.id.clone(), active_changed, restore)
+            };
 
-                let new_active = active_changed.then(|| active.id.clone());
-                self.replace_indexes(monitors);
-                Ok((removed_ids, moved_windows, new_active))
-            })?;
+            let mut next_monitors = monitors.clone();
+            if let Some(slot) = next_monitors.get_mut(&monitor_id) {
+                *slot = next_monitor;
+            }
+            let post_version = self.state_version.load(Ordering::SeqCst) + 1;
+            let post_snapshot = VirtualDesktops {
+                monitors: next_monitors.clone(),
+                pinned: self.pinned.to_vec(),
+                switching: self.switching.load(Ordering::SeqCst) > 0,
+            };
 
-        for (window, desktop) in moved_windows {
-            Self::send(VirtualDesktopEvent::WindowMoved { window, desktop });
-        }
-        for id in removed_ids {
-            Self::send(VirtualDesktopEvent::DesktopDestroyed(id));
-        }
-        if let Some(workspace) = new_active {
-            Self::send(VirtualDesktopEvent::DesktopChanged {
-                monitor: monitor_id,
-                workspace,
-            });
-        }
+            let mut post_events = Vec::new();
+            for (window, desktop) in moved_windows {
+                post_events.push(VirtualDesktopEvent::WindowMoved {
+                    window,
+                    desktop,
+                    snapshot: post_snapshot.clone(),
+                    version: post_version,
+                });
+            }
+            for id in removed_ids {
+                post_events.push(VirtualDesktopEvent::DesktopDestroyed {
+                    id,
+                    snapshot: post_snapshot.clone(),
+                    version: post_version,
+                });
+            }
+            if active_changed {
+                post_events.push(VirtualDesktopEvent::DesktopChanged {
+                    monitor: monitor_id.clone(),
+                    workspace: active_id,
+                    snapshot: post_snapshot,
+                    version: post_version,
+                });
+            }
+
+            let plan = WorkspaceTransitionPlan {
+                hide: Vec::new(),
+                force_hide: false,
+                restore,
+                focus_last: true,
+            };
+            let done_rx = self.executor.enqueue(plan, Vec::new(), post_events)?;
+
+            *monitors = next_monitors;
+            self.state_version.store(post_version, Ordering::SeqCst);
+            self.replace_indexes(monitors);
+            Ok(done_rx)
+        })?;
+
+        done_rx
+            .recv()
+            .map_err(|_| "Virtual desktop window executor terminated unexpectedly")?;
         Ok(())
     }
 
@@ -515,78 +735,34 @@ impl VdManager {
             .get_monitor_of_workspace(workspace_id)
             .ok_or("Workspace not found")?;
         self.monitors
-            .get(&monitor_id, |monitor| {
-                monitor.rename_workspace(workspace_id, name)
+            .get(&monitor_id, |monitor| -> Result<()> {
+                monitor.rename_workspace(workspace_id, name)?;
+                self.bump_state_version();
+                Ok(())
             })
             .ok_or("Monitor not found")??;
         // Not a DesktopChanged, the active workspace didn't change, only its data.
         Self::send(VirtualDesktopEvent::StateChanged);
         Ok(())
     }
-}
 
-trait DesktopWorkspaceExt {
-    fn hide(&self, force: bool);
-    fn restore(&self);
-}
-
-impl DesktopWorkspaceExt for DesktopWorkspace {
-    fn hide(&self, force: bool) {
-        let state = if force {
-            WindowState::ForceMinimized
-        } else {
-            WindowState::Minimized
-        };
-        for id in &self.windows {
-            let window = Window::from(id.handle);
-            if window.is_window() && !window.is_minimized() {
-                let _ = MINIMIZED_BY_WORKSPACES.insert_sync(window.handle());
-                window.set_state(state).log_error();
-            }
-        }
-    }
-
-    fn restore(&self) {
-        let len = self.windows.len();
-        for (idx, id) in self.windows.iter().enumerate() {
-            let addr = &id.handle;
-            let window = Window::from(*addr);
-            let is_minimized = window.is_minimized();
-
-            // avoid restore windows manually minimized by the user
-            if is_minimized && !MINIMIZED_BY_WORKSPACES.contains_sync(addr) {
-                continue;
-            }
-
-            if is_minimized {
-                // Push before set_state to avoid a race where Unminimized
-                // fires on the hook thread before this thread reaches the push.
-                RESTORED_EVENT_QUEUE.push(*addr);
-                // use the sync variant instead of async cuz it will keep the order of restoring
-                window.set_state(WindowState::Restored).log_error();
-            }
-            MINIMIZED_BY_WORKSPACES.remove_sync(addr);
-
-            // ensure correct focus
-            if idx == len - 1 {
-                window.focus().log_error();
-            }
-        }
-    }
-}
-
-impl VdManager {
     /// Update z-order: move the window to the end of its workspace's list,
     /// so it is the last restored (and focused) when the workspace is restored.
     fn move_to_top(&self, window_id: WindowHandle) {
-        let mut updated = false;
-        self.monitors.for_each(|(_, monitor)| {
-            if let Some(workspace) = monitor.workspaces.get_by_window_id_mut(window_id)
-                && let Some(identity) = workspace.remove(window_id)
-            {
-                workspace.windows.push(identity);
-                updated = true;
+        let updated = self.monitors.with_lock(|monitors| {
+            let mut updated = false;
+            for monitor in monitors.values_mut() {
+                if let Some(workspace) = monitor.workspaces.get_by_window_id_mut(window_id)
+                    && let Some(identity) = workspace.remove(window_id)
+                {
+                    workspace.windows.push(identity);
+                    updated = true;
+                }
             }
+            if updated {
+                self.bump_state_version();
+            }
+            updated
         });
         if updated {
             storage::request_save();
@@ -732,6 +908,181 @@ impl VdManager {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct WorkspaceTransitionPlan {
+    hide: Vec<WindowIdentity>,
+    force_hide: bool,
+    restore: Vec<WindowIdentity>,
+    focus_last: bool,
+}
+
+trait WindowVisibilityOps: Send + Sync {
+    /// Returns `Some(is_minimized)` if the window is still alive and matches `id`, or `None`.
+    fn minimize_state(&self, id: WindowIdentity) -> Option<bool>;
+    fn set_state(&self, id: WindowIdentity, state: WindowState) -> Result<()>;
+    fn focus(&self, id: WindowIdentity) -> Result<()>;
+}
+
+struct NativeWindowOps;
+
+impl WindowVisibilityOps for NativeWindowOps {
+    fn minimize_state(&self, id: WindowIdentity) -> Option<bool> {
+        let window = Window::try_from(&id).ok()?;
+        window.is_window().then(|| window.is_minimized())
+    }
+
+    fn set_state(&self, id: WindowIdentity, state: WindowState) -> Result<()> {
+        let window = Window::try_from(&id)?;
+        window.set_state_sync(state)
+    }
+
+    fn focus(&self, id: WindowIdentity) -> Result<()> {
+        let window = Window::try_from(&id)?;
+        window.focus()
+    }
+}
+
+struct VdWindowJob {
+    plan: WorkspaceTransitionPlan,
+    pre_events: Vec<VirtualDesktopEvent>,
+    post_events: Vec<VirtualDesktopEvent>,
+    done: crossbeam_channel::Sender<()>,
+}
+
+pub(super) struct VdWindowExecutor {
+    tx: crossbeam_channel::Sender<VdWindowJob>,
+}
+
+impl VdWindowExecutor {
+    pub(super) fn spawn_native() -> Self {
+        Self::spawn_with_ops_and_events(Arc::new(NativeWindowOps), Arc::new(VdManager::send))
+    }
+
+    fn spawn_with_ops_and_events(
+        ops: Arc<dyn WindowVisibilityOps>,
+        on_event: Arc<dyn Fn(VirtualDesktopEvent) + Send + Sync>,
+    ) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded::<VdWindowJob>();
+        spawn_named_thread("VdWindowOps", move || {
+            while let Ok(job) = rx.recv() {
+                let VdWindowJob {
+                    plan,
+                    pre_events,
+                    post_events,
+                    done,
+                } = job;
+                for event in pre_events {
+                    on_event(event);
+                }
+                execute_transition_plan(&plan, ops.as_ref());
+                for event in post_events {
+                    on_event(event);
+                }
+                // Signal completion only after the job finishes without panicking; if the worker
+                // panics, `done` drops unsignaled so waiters receive `Err` and propagate failure.
+                let _ = done.send(());
+            }
+        });
+        Self { tx }
+    }
+
+    fn enqueue(
+        &self,
+        plan: WorkspaceTransitionPlan,
+        pre_events: Vec<VirtualDesktopEvent>,
+        post_events: Vec<VirtualDesktopEvent>,
+    ) -> Result<crossbeam_channel::Receiver<()>> {
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        self.tx
+            .send(VdWindowJob {
+                plan,
+                pre_events,
+                post_events,
+                done: done_tx,
+            })
+            .map_err(|_| "Virtual desktop window executor is disconnected")?;
+        Ok(done_rx)
+    }
+}
+
+struct SwitchingGuard<'a> {
+    manager: &'a VdManager,
+}
+
+impl<'a> SwitchingGuard<'a> {
+    fn new(manager: &'a VdManager) -> Self {
+        Self { manager }
+    }
+}
+
+impl Drop for SwitchingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(event) = self.manager.finish_switching() {
+            (self.manager.on_event)(event);
+        }
+    }
+}
+
+fn remove_one_restored_entry(handle: WindowHandle) {
+    let mut removed = false;
+    RESTORED_EVENT_QUEUE.retain(|entry| {
+        if !removed && *entry == handle {
+            removed = true;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn execute_transition_plan(plan: &WorkspaceTransitionPlan, ops: &dyn WindowVisibilityOps) {
+    let hide_state = if plan.force_hide {
+        WindowState::ForceMinimized
+    } else {
+        WindowState::Minimized
+    };
+
+    for &id in &plan.hide {
+        if ops.minimize_state(id) == Some(false) {
+            let _ = MINIMIZED_BY_WORKSPACES.insert_sync(id.handle);
+            if let Err(err) = ops.set_state(id, hide_state) {
+                log::error!("Failed to hide workspace window {}: {err}", id);
+                MINIMIZED_BY_WORKSPACES.remove_sync(&id.handle);
+            }
+        }
+    }
+
+    let len = plan.restore.len();
+    for (idx, &id) in plan.restore.iter().enumerate() {
+        let Some(is_minimized) = ops.minimize_state(id) else {
+            continue;
+        };
+
+        // avoid restoring windows manually minimized by the user
+        if is_minimized && !MINIMIZED_BY_WORKSPACES.contains_sync(&id.handle) {
+            continue;
+        }
+
+        if is_minimized {
+            // Push before set_state to avoid a race where Unminimized fires on the hook thread
+            // before this thread reaches the push.
+            RESTORED_EVENT_QUEUE.push(id.handle);
+            if let Err(err) = ops.set_state(id, WindowState::Restored) {
+                log::error!("Failed to restore workspace window {}: {err}", id);
+                remove_one_restored_entry(id.handle);
+                // Keep MINIMIZED_BY_WORKSPACES entry so a subsequent restore can retry.
+                continue;
+            }
+        }
+        MINIMIZED_BY_WORKSPACES.remove_sync(&id.handle);
+
+        // ensure correct focus
+        if plan.focus_last && idx == len - 1 {
+            ops.focus(id).log_error();
+        }
+    }
+}
+
 /// Returns the current identity of a stored window, or `None` if it no longer points to the same
 /// window (its handle could have been reused by another one) or the window can no longer be
 /// managed by the workspaces.
@@ -746,4 +1097,670 @@ fn refresh_stored_identity(stored: &WindowIdentity) -> Option<WindowIdentity> {
     let current = window.id();
     let is_same = stored.is_handle_only() || &current == stored;
     (is_same && window.is_interactable_and_not_hidden()).then_some(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::lock_free::TracedMutex;
+    use std::sync::Barrier;
+
+    struct MockWindowOps {
+        minimized: TracedMutex<HashMap<WindowIdentity, bool>>,
+        fail_hide: TracedMutex<Option<WindowIdentity>>,
+        fail_restore: TracedMutex<Option<WindowIdentity>>,
+        panic_on_hide: TracedMutex<Option<WindowIdentity>>,
+        log: TracedMutex<Vec<String>>,
+        hide_gate: TracedMutex<Option<(WindowIdentity, Arc<Barrier>, Arc<Barrier>)>>,
+    }
+
+    impl MockWindowOps {
+        fn new(windows: impl IntoIterator<Item = (WindowIdentity, bool)>) -> Self {
+            Self {
+                minimized: TracedMutex::new(windows.into_iter().collect()),
+                fail_hide: TracedMutex::new(None),
+                fail_restore: TracedMutex::new(None),
+                panic_on_hide: TracedMutex::new(None),
+                log: TracedMutex::new(Vec::new()),
+                hide_gate: TracedMutex::new(None),
+            }
+        }
+    }
+
+    impl WindowVisibilityOps for MockWindowOps {
+        fn minimize_state(&self, id: WindowIdentity) -> Option<bool> {
+            self.minimized.lock().get(&id).copied()
+        }
+
+        fn set_state(&self, id: WindowIdentity, state: WindowState) -> Result<()> {
+            if matches!(state, WindowState::Minimized | WindowState::ForceMinimized) {
+                let gate = {
+                    let mut slot = self.hide_gate.lock();
+                    if slot.as_ref().is_some_and(|(target, _, _)| *target == id) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((_, entered, release)) = gate {
+                    entered.wait();
+                    release.wait();
+                }
+                if *self.panic_on_hide.lock() == Some(id) {
+                    panic!("simulated executor panic on hide");
+                }
+                if *self.fail_hide.lock() == Some(id) {
+                    return Err("hide failed".into());
+                }
+                if let Some(slot) = self.minimized.lock().get_mut(&id) {
+                    *slot = true;
+                }
+                self.log.lock().push(format!("hide:{}", id.handle));
+                return Ok(());
+            }
+            if matches!(state, WindowState::Restored) {
+                if *self.fail_restore.lock() == Some(id) {
+                    return Err("restore failed".into());
+                }
+                if let Some(slot) = self.minimized.lock().get_mut(&id) {
+                    *slot = false;
+                }
+                self.log.lock().push(format!("restore:{}", id.handle));
+            }
+            Ok(())
+        }
+
+        fn focus(&self, id: WindowIdentity) -> Result<()> {
+            self.log.lock().push(format!("focus:{}", id.handle));
+            Ok(())
+        }
+    }
+
+    fn make_two_workspace_state(
+        mon: &str,
+        w1: WindowIdentity,
+        w2: WindowIdentity,
+    ) -> (VirtualDesktops, WorkspaceId, WorkspaceId) {
+        let mut monitor = VirtualDesktopMonitor::create();
+        let ws1 = monitor.active_workspace_id().clone();
+        let ws2 = monitor.add_workspace_column();
+        monitor
+            .workspaces
+            .get_by_id_mut(&ws1)
+            .unwrap()
+            .windows
+            .push(w1);
+        monitor
+            .workspaces
+            .get_by_id_mut(&ws2)
+            .unwrap()
+            .windows
+            .push(w2);
+
+        let mut monitors = HashMap::new();
+        monitors.insert(MonitorId(mon.to_string()), monitor);
+        let state = VirtualDesktops {
+            monitors,
+            pinned: Vec::new(),
+            switching: false,
+        };
+        (state, ws1, ws2)
+    }
+
+    fn make_three_workspace_state(
+        mon: &str,
+        w1: WindowIdentity,
+        w2: WindowIdentity,
+        w3: WindowIdentity,
+    ) -> (VirtualDesktops, WorkspaceId, WorkspaceId, WorkspaceId) {
+        let mut monitor = VirtualDesktopMonitor::create();
+        let ws1 = monitor.active_workspace_id().clone();
+        let ws2 = monitor.add_workspace_column();
+        let ws3 = monitor.add_workspace_column();
+        monitor
+            .workspaces
+            .get_by_id_mut(&ws1)
+            .unwrap()
+            .windows
+            .push(w1);
+        monitor
+            .workspaces
+            .get_by_id_mut(&ws2)
+            .unwrap()
+            .windows
+            .push(w2);
+        monitor
+            .workspaces
+            .get_by_id_mut(&ws3)
+            .unwrap()
+            .windows
+            .push(w3);
+
+        let mut monitors = HashMap::new();
+        monitors.insert(MonitorId(mon.to_string()), monitor);
+        let state = VirtualDesktops {
+            monitors,
+            pinned: Vec::new(),
+            switching: false,
+        };
+        (state, ws1, ws2, ws3)
+    }
+
+    #[test]
+    fn switch_releases_monitors_lock_before_slow_window_ops() {
+        let w1 = WindowIdentity {
+            handle: 0x9101,
+            pid: 100,
+            process_created_at: 1,
+        };
+        let w2 = WindowIdentity {
+            handle: 0x9102,
+            pid: 101,
+            process_created_at: 2,
+        };
+        let _ = MINIMIZED_BY_WORKSPACES.insert_sync(w2.handle);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let ops = Arc::new(MockWindowOps::new([(w1, false), (w2, true)]));
+        *ops.hide_gate.lock() = Some((w1, entered.clone(), release.clone()));
+
+        let (state, _ws1, ws2) = make_two_workspace_state("mon-lock-test", w1, w2);
+        let manager = Arc::new(VdManager::from_state_with_executor(
+            state,
+            VdWindowExecutor::spawn_with_ops_and_events(ops.clone(), Arc::new(|_| {})),
+        ));
+
+        let mgr_switch = manager.clone();
+        let ws2_clone = ws2.clone();
+        let handle = std::thread::spawn(move || {
+            mgr_switch
+                .switch_to_id_with_delay(&ws2_clone, Duration::ZERO)
+                .unwrap();
+        });
+
+        // Wait deterministically until the executor has entered `set_state(Minimized)`.
+        entered.wait();
+        let active_while_blocked = manager
+            .monitors
+            .get(&MonitorId("mon-lock-test".to_string()), |m| {
+                m.active_workspace_id().clone()
+            });
+        assert_eq!(active_while_blocked, Some(ws2));
+        release.wait();
+
+        handle.join().unwrap();
+        assert_eq!(manager.switching.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *ops.log.lock(),
+            vec![
+                format!("hide:{}", w1.handle),
+                format!("restore:{}", w2.handle),
+                format!("focus:{}", w2.handle),
+            ]
+        );
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w1.handle);
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w2.handle);
+        RESTORED_EVENT_QUEUE.retain(|h| *h != w2.handle);
+    }
+
+    #[test]
+    fn dual_switch_a_b_c_emits_monotonic_snapshots_in_commit_order() {
+        let w1 = WindowIdentity {
+            handle: 0x9401,
+            pid: 400,
+            process_created_at: 1,
+        };
+        let w2 = WindowIdentity {
+            handle: 0x9402,
+            pid: 401,
+            process_created_at: 2,
+        };
+        let w3 = WindowIdentity {
+            handle: 0x9403,
+            pid: 402,
+            process_created_at: 3,
+        };
+        let _ = MINIMIZED_BY_WORKSPACES.insert_sync(w2.handle);
+        let _ = MINIMIZED_BY_WORKSPACES.insert_sync(w3.handle);
+
+        let mon_id = MonitorId("mon-abc".to_string());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let ops = Arc::new(MockWindowOps::new([(w1, false), (w2, true), (w3, true)]));
+        *ops.hide_gate.lock() = Some((w1, entered.clone(), release.clone()));
+
+        let emitted_active: Arc<TracedMutex<Vec<(&'static str, WorkspaceId)>>> =
+            Arc::new(TracedMutex::new(Vec::new()));
+        let emitted_sink = emitted_active.clone();
+        let mon_sink = mon_id.clone();
+
+        let (state, ws1, ws2, ws3) = make_three_workspace_state("mon-abc", w1, w2, w3);
+        let manager = Arc::new(VdManager::from_state_with_executor(
+            state,
+            VdWindowExecutor::spawn_with_ops_and_events(
+                ops.clone(),
+                Arc::new(move |event| {
+                    if let Some((_version, snapshot)) = event.snapshot()
+                        && let Some(mon) = snapshot.monitors.get(&mon_sink)
+                    {
+                        let kind = match event {
+                            VirtualDesktopEvent::SwitchingDesktop { .. } => "pre",
+                            VirtualDesktopEvent::DesktopChanged { .. } => "post",
+                            _ => "other",
+                        };
+                        emitted_sink
+                            .lock()
+                            .push((kind, mon.active_workspace_id().clone()));
+                    }
+                }),
+            ),
+        ));
+
+        let m1 = manager.clone();
+        let ws2_c = ws2.clone();
+        let t1 = std::thread::spawn(move || {
+            m1.switch_to_id_with_delay(&ws2_c, Duration::ZERO).unwrap();
+        });
+
+        // Hold A->B mid-flight while B->C is committed onto the same FIFO queue.
+        entered.wait();
+        let m2 = manager.clone();
+        let ws3_c = ws3.clone();
+        let t2 = std::thread::spawn(move || {
+            m2.switch_to_id_with_delay(&ws3_c, Duration::ZERO).unwrap();
+        });
+
+        // Wait deterministically until t2 has committed active == ws3 while t1 is still parked.
+        loop {
+            if manager
+                .monitors
+                .get(&mon_id, |m| m.active_workspace_id() == &ws3)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        release.wait();
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert_eq!(
+            *emitted_active.lock(),
+            vec![
+                ("pre", ws1),
+                ("post", ws2.clone()),
+                ("pre", ws2),
+                ("post", ws3),
+            ]
+        );
+        for w in [w1, w2, w3] {
+            MINIMIZED_BY_WORKSPACES.remove_sync(&w.handle);
+            RESTORED_EVENT_QUEUE.retain(|h| *h != w.handle);
+        }
+    }
+
+    #[test]
+    fn same_target_switch_waits_for_inflight_transition() {
+        let w1 = WindowIdentity {
+            handle: 0x9501,
+            pid: 500,
+            process_created_at: 1,
+        };
+        let w2 = WindowIdentity {
+            handle: 0x9502,
+            pid: 501,
+            process_created_at: 2,
+        };
+        let _ = MINIMIZED_BY_WORKSPACES.insert_sync(w2.handle);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let ops = Arc::new(MockWindowOps::new([(w1, false), (w2, true)]));
+        *ops.hide_gate.lock() = Some((w1, entered.clone(), release.clone()));
+
+        let (state, _ws1, ws2) = make_two_workspace_state("mon-same-target", w1, w2);
+        let manager = Arc::new(VdManager::from_state_with_executor(
+            state,
+            VdWindowExecutor::spawn_with_ops_and_events(ops.clone(), Arc::new(|_| {})),
+        ));
+
+        let m1 = manager.clone();
+        let ws2_a = ws2.clone();
+        let t1 = std::thread::spawn(move || {
+            m1.switch_to_id_with_delay(&ws2_a, Duration::ZERO).unwrap();
+        });
+
+        entered.wait();
+
+        // Second call targeting the same ws2 must NOT return before the in-flight transition finishes.
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let m2 = manager.clone();
+        let ws2_b = ws2.clone();
+        let t2 = std::thread::spawn(move || {
+            let res = m2.switch_to_id_with_delay(&ws2_b, Duration::ZERO);
+            let _ = done_tx.send(res);
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+            "same-target switch must wait for the in-flight FIFO job"
+        );
+        release.wait();
+
+        done_rx.recv().unwrap().unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(manager.switching.load(Ordering::SeqCst), 0);
+
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w1.handle);
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w2.handle);
+        RESTORED_EVENT_QUEUE.retain(|h| *h != w2.handle);
+    }
+
+    #[test]
+    fn executor_panic_propagates_error_and_resets_switching_counter() {
+        let w1 = WindowIdentity {
+            handle: 0x9601,
+            pid: 600,
+            process_created_at: 1,
+        };
+        let w2 = WindowIdentity {
+            handle: 0x9602,
+            pid: 601,
+            process_created_at: 2,
+        };
+        let ops = Arc::new(MockWindowOps::new([(w1, false), (w2, true)]));
+        *ops.panic_on_hide.lock() = Some(w1);
+
+        let (state, _ws1, ws2) = make_two_workspace_state("mon-panic", w1, w2);
+        let manager = VdManager::from_state_with_executor(
+            state,
+            VdWindowExecutor::spawn_with_ops_and_events(ops, Arc::new(|_| {})),
+        );
+
+        let err = manager.switch_to_id_with_delay(&ws2, Duration::ZERO);
+        assert!(err.is_err(), "worker panic must propagate as Err");
+        assert_eq!(manager.switching.load(Ordering::SeqCst), 0);
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w1.handle);
+    }
+
+    #[test]
+    fn reused_hwnd_with_different_identity_is_skipped() {
+        let live_id = WindowIdentity {
+            handle: 0x9701,
+            pid: 700,
+            process_created_at: 10,
+        };
+        let stale_id = WindowIdentity {
+            handle: 0x9701,
+            pid: 701,
+            process_created_at: 20,
+        };
+        let ops = MockWindowOps::new([(live_id, false)]);
+        let _ = MINIMIZED_BY_WORKSPACES.insert_sync(stale_id.handle);
+
+        let plan = WorkspaceTransitionPlan {
+            hide: vec![stale_id],
+            force_hide: false,
+            restore: vec![stale_id],
+            focus_last: true,
+        };
+        execute_transition_plan(&plan, &ops);
+
+        assert!(
+            ops.log.lock().is_empty(),
+            "stale identity sharing a reused HWND must be ignored"
+        );
+        MINIMIZED_BY_WORKSPACES.remove_sync(&stale_id.handle);
+    }
+
+    #[test]
+    fn stale_window_moved_snapshot_does_not_revert_concurrent_rename() {
+        let w1 = WindowIdentity {
+            handle: 0x9801,
+            pid: 800,
+            process_created_at: 1,
+        };
+        let w2 = WindowIdentity {
+            handle: 0x9802,
+            pid: 801,
+            process_created_at: 2,
+        };
+        let mon_id = MonitorId("mon-rename-race".to_string());
+        let (state, ws1, ws2) = make_two_workspace_state("mon-rename-race", w1, w2);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let ops = Arc::new(MockWindowOps::new([(w1, false), (w2, true)]));
+        *ops.hide_gate.lock() = Some((w1, entered.clone(), release.clone()));
+
+        let publisher = Arc::new(super::super::domain::SnapshotPublisher::new());
+        let emitted_names: Arc<TracedMutex<Vec<Option<String>>>> =
+            Arc::new(TracedMutex::new(Vec::new()));
+
+        let pub_sink = publisher.clone();
+        let names_sink = emitted_names.clone();
+        let mon_sink = mon_id.clone();
+        let ws1_sink = ws1.clone();
+
+        let manager = Arc::new(VdManager::from_state_with_executor(
+            state,
+            VdWindowExecutor::spawn_with_ops_and_events(
+                ops,
+                Arc::new(move |event| {
+                    if let Some((version, snapshot)) = event.snapshot() {
+                        pub_sink.publish(version, snapshot, |snap| {
+                            let name = snap
+                                .monitors
+                                .get(&mon_sink)
+                                .and_then(|m| m.workspaces.get_by_id(&ws1_sink))
+                                .and_then(|ws| ws.name.clone());
+                            names_sink.lock().push(name);
+                        });
+                    }
+                }),
+            ),
+        ));
+
+        let mgr_move = manager.clone();
+        let ws2_move = ws2.clone();
+        let move_thread = std::thread::spawn(move || {
+            mgr_move
+                .send_to(&Window::from(w1.handle), &ws2_move)
+                .unwrap();
+        });
+
+        // Pause `send_to` mid-hide (its queued WindowMoved snapshot still has name: None at v=1).
+        entered.wait();
+
+        // Concurrently rename ws1 to "Work" (bumps state_version to v=2) and publish live snapshot.
+        manager
+            .rename_desktop(&ws1, Some("Work".to_string()))
+            .unwrap();
+        let (rename_ver, rename_snap) = manager.snapshot_with_version();
+        assert!(publisher.publish(rename_ver, rename_snap, |snap| {
+            let name = snap
+                .monitors
+                .get(&mon_id)
+                .and_then(|m| m.workspaces.get_by_id(&ws1))
+                .and_then(|ws| ws.name.clone());
+            emitted_names.lock().push(name);
+        }));
+
+        // Resume `send_to`; its stale v=1 WindowMoved snapshot must be dropped by SnapshotPublisher.
+        release.wait();
+        move_thread.join().unwrap();
+
+        assert_eq!(*emitted_names.lock(), vec![Some("Work".to_string())]);
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w1.handle);
+    }
+
+    #[test]
+    fn failed_hide_and_restore_roll_back_transient_markers() {
+        let w_hide = WindowIdentity {
+            handle: 0x9201,
+            pid: 200,
+            process_created_at: 1,
+        };
+        let w_restore = WindowIdentity {
+            handle: 0x9202,
+            pid: 201,
+            process_created_at: 2,
+        };
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w_hide.handle);
+        let _ = MINIMIZED_BY_WORKSPACES.insert_sync(w_restore.handle);
+        RESTORED_EVENT_QUEUE.retain(|h| *h != w_restore.handle);
+
+        let ops = MockWindowOps::new([(w_hide, false), (w_restore, true)]);
+        *ops.fail_hide.lock() = Some(w_hide);
+        *ops.fail_restore.lock() = Some(w_restore);
+
+        let plan = WorkspaceTransitionPlan {
+            hide: vec![w_hide],
+            force_hide: false,
+            restore: vec![w_restore],
+            focus_last: true,
+        };
+        execute_transition_plan(&plan, &ops);
+
+        // Failed hide must NOT leave a stale MINIMIZED_BY_WORKSPACES marker.
+        assert!(!MINIMIZED_BY_WORKSPACES.contains_sync(&w_hide.handle));
+        // Failed restore must roll back RESTORED_EVENT_QUEUE and keep MINIMIZED_BY_WORKSPACES retryable.
+        assert!(MINIMIZED_BY_WORKSPACES.contains_sync(&w_restore.handle));
+        assert!(!RESTORED_EVENT_QUEUE.any(|h| *h == w_restore.handle));
+
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w_restore.handle);
+    }
+
+    #[test]
+    fn disconnected_executor_does_not_mutate_monitors_or_indexes() {
+        let w1 = WindowIdentity {
+            handle: 0x9301,
+            pid: 300,
+            process_created_at: 1,
+        };
+        let w2 = WindowIdentity {
+            handle: 0x9302,
+            pid: 301,
+            process_created_at: 2,
+        };
+        let (state, ws1, ws2) = make_two_workspace_state("mon-disc", w1, w2);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        drop(rx); // disconnect immediately
+
+        let manager = VdManager::from_state_with_executor(state, VdWindowExecutor { tx });
+        assert!(
+            manager
+                .switch_to_id_with_delay(&ws2, Duration::ZERO)
+                .is_err()
+        );
+        let active = manager
+            .monitors
+            .get(&MonitorId("mon-disc".to_string()), |m| {
+                m.active_workspace_id().clone()
+            });
+        assert_eq!(active, Some(ws1));
+        assert_eq!(manager.switching.load(Ordering::SeqCst), 0);
+
+        assert!(manager.destroy_desktop(&ws2).is_err());
+        assert!(manager.get_monitor_of_workspace(&ws2).is_some());
+    }
+
+    #[test]
+    fn switching_guard_decrements_counter_even_on_panic() {
+        let w1 = WindowIdentity {
+            handle: 0x9901,
+            pid: 900,
+            process_created_at: 1,
+        };
+        let w2 = WindowIdentity {
+            handle: 0x9902,
+            pid: 901,
+            process_created_at: 2,
+        };
+        let (state, _, _) = make_two_workspace_state("mon-guard-panic", w1, w2);
+        let ops = Arc::new(MockWindowOps::new([]));
+        let manager = VdManager::from_state_with_executor_and_events(
+            state,
+            VdWindowExecutor::spawn_with_ops_and_events(ops, Arc::new(|_| {})),
+            Arc::new(|_| {}),
+        );
+        manager.switching.store(1, Ordering::SeqCst);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SwitchingGuard::new(&manager);
+            panic!("simulated failure");
+        }));
+        assert!(res.is_err());
+        assert_eq!(manager.switching.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn stale_window_moved_captured_during_switching_does_not_revert_switching_false() {
+        let w1 = WindowIdentity {
+            handle: 0x9A01,
+            pid: 910,
+            process_created_at: 1,
+        };
+        let w2 = WindowIdentity {
+            handle: 0x9A02,
+            pid: 911,
+            process_created_at: 2,
+        };
+        let (state, _ws1, ws2) = make_two_workspace_state("mon-switch-settle", w1, w2);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let ops = Arc::new(MockWindowOps::new([(w1, false), (w2, true)]));
+        *ops.hide_gate.lock() = Some((w1, entered.clone(), release.clone()));
+
+        let publisher = Arc::new(super::super::domain::SnapshotPublisher::new());
+        let switching_history: Arc<TracedMutex<Vec<bool>>> = Arc::new(TracedMutex::new(Vec::new()));
+
+        let pub_sink = publisher.clone();
+        let hist_sink = switching_history.clone();
+        let on_event: Arc<dyn Fn(VirtualDesktopEvent) + Send + Sync> = Arc::new(move |event| {
+            if let Some((version, snapshot)) = event.snapshot() {
+                pub_sink.publish(version, snapshot, |snap| {
+                    hist_sink.lock().push(snap.switching);
+                });
+            }
+        });
+
+        let manager = Arc::new(VdManager::from_state_with_executor_and_events(
+            state,
+            VdWindowExecutor::spawn_with_ops_and_events(ops, on_event.clone()),
+            on_event,
+        ));
+
+        // Simulate being inside a switch's settle period (`switching == 1`) with an active guard.
+        manager.switching.store(1, Ordering::SeqCst);
+        let guard = SwitchingGuard::new(&manager);
+
+        let mgr_move = manager.clone();
+        let ws2_move = ws2.clone();
+        let move_thread = std::thread::spawn(move || {
+            mgr_move
+                .send_to(&Window::from(w1.handle), &ws2_move)
+                .unwrap();
+        });
+
+        // Wait until `send_to` has captured `(v, switching: true)` and parked inside `hide()`.
+        entered.wait();
+
+        // Settle period ends while `send_to` is still parked: guard drops, bumps state_version,
+        // and publishes `(v+1, switching: false)`.
+        drop(guard);
+        assert_eq!(*switching_history.lock(), vec![false]);
+
+        // Unblock `send_to`; its stale `(v, switching: true)` snapshot must be dropped so
+        // webviews remain at `switching: false`.
+        release.wait();
+        move_thread.join().unwrap();
+
+        assert_eq!(*switching_history.lock(), vec![false]);
+        MINIMIZED_BY_WORKSPACES.remove_sync(&w1.handle);
+    }
 }

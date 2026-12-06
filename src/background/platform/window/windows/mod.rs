@@ -186,6 +186,19 @@ impl NativeWindow {
         }
     }
 
+    /// Like [`NativeWindow::set_state`], but waits for the service IPC receipt on elevated
+    /// windows. Must only be called when no `TracedMutex` guard is held.
+    pub fn set_state_sync(&self, state: WindowState) -> Result<()> {
+        if self.is_manageable_from_unelevated() {
+            WindowsApi::show_window(self.0, to_show_command(state))
+        } else {
+            ServicePipe::request_sync(SvcAction::ShowWindow {
+                window: self.handle(),
+                state,
+            })
+        }
+    }
+
     pub fn set_state_async(&self, state: WindowState) -> Result<()> {
         if self.is_manageable_from_unelevated() {
             WindowsApi::show_window_async(self.0, to_show_command(state))

@@ -189,6 +189,12 @@ impl Window {
         self.0.set_state(state)
     }
 
+    /// Like [`Window::set_state`], waiting for the elevated service receipt when applicable.
+    /// Must only be called outside any `TracedMutex` lock.
+    pub fn set_state_sync(&self, state: WindowState) -> Result<()> {
+        self.0.set_state_sync(state)
+    }
+
     /// Like [`Window::set_state`] but without waiting for the window to process it.
     pub fn set_state_async(&self, state: WindowState) -> Result<()> {
         self.0.set_state_async(state)
