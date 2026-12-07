@@ -29,15 +29,12 @@ pub static WIDGET_MANAGER: LazyLock<WidgetManager> = LazyLock::new(WidgetManager
 pub static GAME_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PREWARM_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+// Only prewarm high-frequency taskbar popups whose hover/overflow interaction
+// depends on an already-warm webview; lower-frequency toolbar popups stay lazy
+// and spawn on first click to avoid keeping 6 idle WebView2 renderers resident.
 const BUILT_IN_TASKBAR_POPUPS: &[(&str, &str)] = &[
     ("@seelen/weg", "@seelen/weg-preview"),
     ("@seelen/fancy-toolbar", "@seelen/system-tray"),
-    ("@seelen/fancy-toolbar", "@seelen/calendar-popup"),
-    ("@seelen/fancy-toolbar", "@seelen/bluetooth-popup"),
-    ("@seelen/fancy-toolbar", "@seelen/network-popup"),
-    ("@seelen/fancy-toolbar", "@seelen/media-popup"),
-    ("@seelen/fancy-toolbar", "@seelen/notifications"),
-    ("@seelen/fancy-toolbar", "@seelen/quick-settings"),
 ];
 const PREWARM_STAGGER: Duration = Duration::from_millis(500);
 
@@ -219,11 +216,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prewarm_only_targets_builtin_taskbar_popups() {
-        assert_eq!(BUILT_IN_TASKBAR_POPUPS.len(), 8);
-        assert!(BUILT_IN_TASKBAR_POPUPS.iter().all(|(host, popup)| {
-            (*host == "@seelen/fancy-toolbar" || *host == "@seelen/weg")
-                && popup.starts_with("@seelen/")
-        }));
+    fn prewarm_only_targets_high_frequency_builtin_taskbar_popups() {
+        assert_eq!(
+            BUILT_IN_TASKBAR_POPUPS,
+            &[
+                ("@seelen/weg", "@seelen/weg-preview"),
+                ("@seelen/fancy-toolbar", "@seelen/system-tray"),
+            ]
+        );
+    }
+
+    #[test]
+    fn prewarm_excludes_lower_frequency_toolbar_popups() {
+        for deferred in [
+            "@seelen/calendar-popup",
+            "@seelen/bluetooth-popup",
+            "@seelen/network-popup",
+            "@seelen/media-popup",
+            "@seelen/notifications",
+            "@seelen/quick-settings",
+        ] {
+            assert!(
+                !BUILT_IN_TASKBAR_POPUPS
+                    .iter()
+                    .any(|(_, popup)| *popup == deferred),
+                "lower-frequency popup {deferred} should load on demand instead of startup prewarm"
+            );
+        }
     }
 }
