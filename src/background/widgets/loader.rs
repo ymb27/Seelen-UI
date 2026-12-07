@@ -20,16 +20,12 @@ use crate::{
     utils::lock_free::SyncHashMap,
     widgets::{
         WidgetWebviewLabel,
-        manager::{GAME_MODE_ACTIVE, WIDGET_MANAGER},
+        lifecycle::allocate_pod_generation,
+        manager::WIDGET_MANAGER,
         notify_widget_statuses_change,
         webview::{self, WidgetWebview},
     },
 };
-
-pub enum PodSource {
-    Static,
-    Runtime,
-}
 
 const LIVENESS_PROVE_INTERVAL: Duration = Duration::from_secs(5);
 const LIVENESS_PROVE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -54,38 +50,76 @@ impl WidgetDeployment {
         }
     }
 
-    /// Will revaluate all widget instances and remove or add them based on current user settings
-    pub fn reconcile(&self) {
+    /// Re-evaluates all widget instances based on current settings and connected monitors.
+    /// Never locks `WIDGET_LIFECYCLE` or drops windows under lock; returns removed pods and
+    /// newly created pod metadata for the caller to process strictly outside locks.
+    pub fn reconcile(&self) -> ReconcileDelta {
+        let mut delta = ReconcileDelta::default();
         match self.definition.instances {
             WidgetInstanceMode::Single => {
                 if self.pods.is_empty() {
                     let label = WidgetWebviewLabel::new(&self.definition.id, None, None);
-                    let instance = WidgetPod::create(label, None, PodSource::Static);
-                    self.pods.upsert(instance.label.clone(), instance);
+                    let generation = allocate_pod_generation();
+                    let instance = WidgetPod::create_unregistered(
+                        label.clone(),
+                        None,
+                        PodSource::Static,
+                        generation,
+                    );
+                    self.pods.upsert(label.clone(), instance);
+                    delta.added.push(RegisteredPod {
+                        label,
+                        generation,
+                        owner_hwnd: None,
+                    });
                 }
             }
             WidgetInstanceMode::Multiple => {
                 let nil_id = Uuid::nil();
                 if !self.definition.lazy && self.pods.is_empty() {
                     let label = WidgetWebviewLabel::new(&self.definition.id, None, Some(&nil_id));
-                    let instance = WidgetPod::create(label, None, PodSource::Static);
-                    self.pods.upsert(instance.label.clone(), instance);
+                    let generation = allocate_pod_generation();
+                    let instance = WidgetPod::create_unregistered(
+                        label.clone(),
+                        None,
+                        PodSource::Static,
+                        generation,
+                    );
+                    self.pods.upsert(label.clone(), instance);
+                    delta.added.push(RegisteredPod {
+                        label,
+                        generation,
+                        owner_hwnd: None,
+                    });
                 }
 
                 let replicas_ids = FULL_STATE
                     .load()
                     .get_widget_instances_ids(&self.definition.id);
 
-                // Remove deleted static instances; runtime pods are never evicted by reconcile.
-                self.pods.retain(|(label, pod)| {
-                    if matches!(pod.source, PodSource::Runtime) {
-                        return true;
-                    }
-                    let instance_id = label.instance_id.expect("Missing instance id");
-                    instance_id == nil_id || replicas_ids.contains(&instance_id)
-                });
+                let to_remove: Vec<WidgetWebviewLabel> = self
+                    .pods
+                    .map(|(label, pod)| {
+                        if matches!(pod.source, PodSource::Runtime) {
+                            return None;
+                        }
+                        let instance_id = label.instance_id.expect("Missing instance id");
+                        if instance_id == nil_id || replicas_ids.contains(&instance_id) {
+                            None
+                        } else {
+                            Some(label.clone())
+                        }
+                    })
+                    .into_iter()
+                    .flatten()
+                    .collect();
 
-                // Add new instances
+                for label in to_remove {
+                    if let Some(pod) = self.pods.remove(&label) {
+                        delta.removed.push(pod);
+                    }
+                }
+
                 for replica_id in replicas_ids {
                     if !self
                         .pods
@@ -93,8 +127,19 @@ impl WidgetDeployment {
                     {
                         let label =
                             WidgetWebviewLabel::new(&self.definition.id, None, Some(&replica_id));
-                        let instance = WidgetPod::create(label, None, PodSource::Static);
-                        self.pods.upsert(instance.label.clone(), instance);
+                        let generation = allocate_pod_generation();
+                        let instance = WidgetPod::create_unregistered(
+                            label.clone(),
+                            None,
+                            PodSource::Static,
+                            generation,
+                        );
+                        self.pods.upsert(label.clone(), instance);
+                        delta.added.push(RegisteredPod {
+                            label,
+                            generation,
+                            owner_hwnd: None,
+                        });
                     }
                 }
             }
@@ -102,14 +147,28 @@ impl WidgetDeployment {
                 let configs = FULL_STATE.load();
                 let connected_ids = MonitorManager::instance().get_cached_ids();
 
-                // Remove disabled or disconnected instances
-                self.pods.retain(|(label, _)| {
-                    let monitor_id = label.monitor_id.as_ref().expect("Missing monitor id");
-                    connected_ids.contains(monitor_id)
-                        && configs.is_widget_enable_on_monitor(&self.definition.id, monitor_id)
-                });
+                let to_remove: Vec<WidgetWebviewLabel> = self
+                    .pods
+                    .map(|(label, _)| {
+                        let monitor_id = label.monitor_id.as_ref().expect("Missing monitor id");
+                        if connected_ids.contains(monitor_id)
+                            && configs.is_widget_enable_on_monitor(&self.definition.id, monitor_id)
+                        {
+                            None
+                        } else {
+                            Some(label.clone())
+                        }
+                    })
+                    .into_iter()
+                    .flatten()
+                    .collect();
 
-                // Add new/enabled instances
+                for label in to_remove {
+                    if let Some(pod) = self.pods.remove(&label) {
+                        delta.removed.push(pod);
+                    }
+                }
+
                 for monitor_id in connected_ids {
                     if self
                         .pods
@@ -124,38 +183,309 @@ impl WidgetDeployment {
 
                     let label =
                         WidgetWebviewLabel::new(&self.definition.id, Some(&monitor_id), None);
-                    let instance = WidgetPod::create(label, None, PodSource::Static);
-                    self.pods.upsert(instance.label.clone(), instance);
+                    let generation = allocate_pod_generation();
+                    let instance = WidgetPod::create_unregistered(
+                        label.clone(),
+                        None,
+                        PodSource::Static,
+                        generation,
+                    );
+                    self.pods.upsert(label.clone(), instance);
+                    delta.added.push(RegisteredPod {
+                        label,
+                        generation,
+                        owner_hwnd: None,
+                    });
                 }
             }
         }
+        delta
     }
 
-    pub fn start_all_webviews(&self) {
-        self.pods.for_each(|(_k, pod)| {
-            pod.run(&self.definition);
-        });
+    /// Atomically retires the pod matching `destroyed_generation` and, when `!game_mode` and
+    /// the static instance is still valid, swaps in an unregistered replacement `Pending` pod
+    /// under the same short map lock so `pods` never observes an empty gap.
+    /// Returns `(retired_pod, replacement_installed)` for out-of-lock drop.
+    pub fn swap_destroyed_pod_for_handoff(
+        &self,
+        label: &WidgetWebviewLabel,
+        destroyed_generation: u64,
+        next_generation: Option<u64>,
+    ) -> (Option<WidgetPod>, bool) {
+        let matched_source = self
+            .pods
+            .get(label, |pod| {
+                (pod.generation == destroyed_generation).then_some(pod.source)
+            })
+            .flatten();
+        let Some(source) = matched_source else {
+            return (None, false);
+        };
+
+        let Some(next_gen) = next_generation else {
+            return (self.pods.remove(label), false);
+        };
+
+        let can_replace = match (self.definition.instances, source) {
+            (WidgetInstanceMode::Single, _) => true,
+            (WidgetInstanceMode::ReplicaByMonitor, _) => {
+                label.monitor_id.as_ref().is_some_and(|mid| {
+                    let configs = FULL_STATE.load();
+                    let connected_ids = MonitorManager::instance().get_cached_ids();
+                    connected_ids.contains(mid)
+                        && configs.is_widget_enable_on_monitor(&self.definition.id, mid)
+                })
+            }
+            (WidgetInstanceMode::Multiple, PodSource::Static) => {
+                let nil_id = Uuid::nil();
+                let replicas_ids = FULL_STATE
+                    .load()
+                    .get_widget_instances_ids(&self.definition.id);
+                label.instance_id.is_some_and(|id| {
+                    (!self.definition.lazy && id == nil_id) || replicas_ids.contains(&id)
+                })
+            }
+            (WidgetInstanceMode::Multiple, PodSource::Runtime) => false,
+        };
+
+        if !can_replace {
+            return (self.pods.remove(label), false);
+        }
+
+        let replacement =
+            WidgetPod::create_unregistered(label.clone(), None, PodSource::Static, next_gen);
+        let retired = self.pods.upsert(label.clone(), replacement);
+        (retired, true)
     }
 
-    pub fn start_webview(&self, label: &WidgetWebviewLabel) {
-        self.pods.get(label, |pod| {
-            pod.run(&self.definition);
-        });
-    }
-
-    pub fn create_runtime_instance(&self, instance_id: &Uuid, owner_hwnd: Option<WindowHandle>) {
+    /// Creates a runtime pod for `Multiple` widgets without touching `WIDGET_LIFECYCLE`.
+    /// Returns `Some(RegisteredPod)` when newly inserted so the caller registers it outside locks.
+    pub fn ensure_runtime_instance(
+        &self,
+        instance_id: &Uuid,
+        owner_hwnd: Option<WindowHandle>,
+    ) -> Option<RegisteredPod> {
         let label = WidgetWebviewLabel::new(&self.definition.id, None, Some(instance_id));
-        let instance = WidgetPod::create(label, owner_hwnd, PodSource::Runtime);
-        self.pods.upsert(instance.label.clone(), instance);
+        if self.pods.contains_key(&label) {
+            return None;
+        }
+        let generation = allocate_pod_generation();
+        let instance = WidgetPod::create_unregistered(
+            label.clone(),
+            owner_hwnd,
+            PodSource::Runtime,
+            generation,
+        );
+        self.pods.upsert(label.clone(), instance);
+        Some(RegisteredPod {
+            label,
+            generation,
+            owner_hwnd,
+        })
     }
 
-    pub fn kill_pod(&self, label: &WidgetWebviewLabel) {
-        self.pods.remove(label);
+    pub fn collect_startable_labels(&self) -> Vec<WidgetWebviewLabel> {
+        self.pods
+            .map(|(label, pod)| pod.can_claim_start().then(|| label.clone()))
+            .into_iter()
+            .flatten()
+            .collect()
     }
+
+    /// Returns whether `label` still refers to an enabled, valid target (e.g. connected monitor).
+    pub fn is_target_valid(&self, label: &WidgetWebviewLabel) -> bool {
+        match self.definition.instances {
+            WidgetInstanceMode::Single | WidgetInstanceMode::Multiple => true,
+            WidgetInstanceMode::ReplicaByMonitor => label.monitor_id.as_ref().is_some_and(|mid| {
+                let configs = FULL_STATE.load();
+                let connected_ids = MonitorManager::instance().get_cached_ids();
+                connected_ids.contains(mid)
+                    && configs.is_widget_enable_on_monitor(&self.definition.id, mid)
+            }),
+        }
+    }
+
+    /// Read-only peek of a startable pod's generation (never mutates `WidgetStatus`).
+    pub fn peek_startable_generation(&self, label: &WidgetWebviewLabel) -> Option<u64> {
+        self.pods
+            .get(label, |pod| pod.can_claim_start().then_some(pod.generation))
+            .flatten()
+    }
+
+    /// Claims the exact `expected_generation` pod for out-of-lock webview creation AFTER
+    /// `WIDGET_LIFECYCLE.claim_start_for_generation` has exclusively awarded the start lease.
+    pub fn claim_pod_for_generation(
+        &self,
+        label: &WidgetWebviewLabel,
+        expected_generation: u64,
+        suspend_epoch: u64,
+    ) -> Option<StartClaim> {
+        let definition = self.definition.clone();
+        self.pods
+            .get(label, |pod| {
+                if pod.generation != expected_generation || !pod.can_claim_start() {
+                    return None;
+                }
+                pod.set_status(WidgetStatus::Creating);
+                Some(StartClaim {
+                    label: pod.label.clone(),
+                    generation: pod.generation,
+                    suspend_epoch,
+                    owner_hwnd: pod.owner_hwnd,
+                    definition,
+                    live: pod.live.clone(),
+                })
+            })
+            .flatten()
+    }
+
+    /// Returns a cloned immutable handle to the exact `tauri::WebviewWindow` owned by `generation`.
+    pub fn webview_handle_for_generation(
+        &self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+    ) -> Option<tauri::WebviewWindow> {
+        self.pods
+            .get(label, |pod| {
+                (pod.generation == generation)
+                    .then(|| pod.window.as_ref().map(WidgetWebview::handle))
+                    .flatten()
+            })
+            .flatten()
+    }
+
+    /// Commits a webview created outside locks back into the matching pod generation.
+    /// Returns `Some(window)` if the pod was removed or superseded so the caller drops it outside locks.
+    pub fn commit_created_webview(
+        &self,
+        claim: &StartClaim,
+        window: WidgetWebview,
+    ) -> Option<WidgetWebview> {
+        let mut window_slot = Some(window);
+        let committed = self
+            .pods
+            .get(&claim.label, |pod| {
+                if pod.generation != claim.generation || pod.status() != &WidgetStatus::Creating {
+                    return false;
+                }
+                if let Some(window) = window_slot.take() {
+                    pod.attach_window(window);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+
+        if committed { None } else { window_slot }
+    }
+
+    /// Records creation failure on the matching pod generation so subsequent clicks may retry.
+    pub fn fail_claimed_start(&self, label: &WidgetWebviewLabel, generation: u64) {
+        self.pods.get(label, |pod| {
+            if pod.generation == generation && pod.status() == &WidgetStatus::Creating {
+                pod.set_status(WidgetStatus::CrashedOnCreation);
+            }
+        });
+    }
+
+    /// Collects reload snapshots (label, generation, handle) without calling `reload()` under lock.
+    pub fn collect_reload_targets(&self) -> Vec<ReloadTarget> {
+        self.pods
+            .map(|(label, pod)| {
+                pod.window.as_ref().map(|window| ReloadTarget {
+                    label: label.clone(),
+                    generation: pod.generation,
+                    webview: window.handle(),
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    pub fn reload_target_for_label(
+        &self,
+        label: &WidgetWebviewLabel,
+        expected_generation: Option<u64>,
+    ) -> Option<ReloadTarget> {
+        self.pods
+            .get(label, |pod| {
+                if expected_generation.is_some_and(|g| pod.generation != g) {
+                    return None;
+                }
+                pod.window.as_ref().map(|window| ReloadTarget {
+                    label: label.clone(),
+                    generation: pod.generation,
+                    webview: window.handle(),
+                })
+            })
+            .flatten()
+    }
+
+    /// Collects pure metadata + cached HWND snapshots so `Window::id()` runs strictly outside locks.
+    pub fn snapshot_debug_pods(&self) -> Vec<PodDebugSnapshot> {
+        self.pods.map(|(_, pod)| PodDebugSnapshot {
+            label: pod.label.raw.clone(),
+            widget_id: pod.label.widget_id.to_string(),
+            monitor_id: pod.label.monitor_id.as_ref().map(|m| m.to_string()),
+            instance_id: pod.label.instance_id.map(|id| id.to_string()),
+            status: *pod.status(),
+            hwnd: pod.hwnd(),
+        })
+    }
+
+    /// Drains all pods from this deployment so they can be dropped outside locks.
+    pub fn take_all_pods(&self) -> Vec<WidgetPod> {
+        self.pods.take().into_values().collect()
+    }
+}
+
+#[derive(Default)]
+pub struct ReconcileDelta {
+    pub removed: Vec<WidgetPod>,
+    pub added: Vec<RegisteredPod>,
+}
+
+pub struct RegisteredPod {
+    pub label: WidgetWebviewLabel,
+    pub generation: u64,
+    pub owner_hwnd: Option<WindowHandle>,
+}
+
+pub struct ReloadTarget {
+    pub label: WidgetWebviewLabel,
+    pub generation: u64,
+    pub webview: tauri::WebviewWindow,
+}
+
+pub struct PodDebugSnapshot {
+    pub label: String,
+    pub widget_id: String,
+    pub monitor_id: Option<String>,
+    pub instance_id: Option<String>,
+    pub status: WidgetStatus,
+    pub hwnd: Option<WindowHandle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodSource {
+    Static,
+    Runtime,
+}
+
+pub struct StartClaim {
+    pub label: WidgetWebviewLabel,
+    pub generation: u64,
+    pub suspend_epoch: u64,
+    pub owner_hwnd: Option<WindowHandle>,
+    pub definition: Arc<Widget>,
+    pub live: Arc<tokio::sync::Notify>,
 }
 
 pub struct WidgetPod {
     pub label: WidgetWebviewLabel,
+    pub generation: u64,
     pub source: PodSource,
 
     window: Option<WidgetWebview>,
@@ -169,13 +499,15 @@ pub struct WidgetPod {
 }
 
 impl WidgetPod {
-    fn create(
+    fn create_unregistered(
         label: WidgetWebviewLabel,
         owner_hwnd: Option<WindowHandle>,
         source: PodSource,
+        generation: u64,
     ) -> Self {
         Self {
             label,
+            generation,
             source,
             window: None,
             _status: WidgetStatus::Pending,
@@ -192,9 +524,15 @@ impl WidgetPod {
     }
 
     pub fn hwnd(&self) -> Option<WindowHandle> {
-        webview::native_window(&self.window.as_ref()?.0)
-            .ok()
-            .map(|window| window.handle())
+        self.window.as_ref().map(WidgetWebview::cached_hwnd)
+    }
+
+    pub fn can_claim_start(&self) -> bool {
+        self.window.is_none()
+            && matches!(
+                self._status,
+                WidgetStatus::Pending | WidgetStatus::CrashedOnCreation
+            )
     }
 
     pub fn set_status(&mut self, status: WidgetStatus) {
@@ -207,65 +545,9 @@ impl WidgetPod {
         self.window.is_some() && self.status() == &WidgetStatus::Ready
     }
 
-    pub fn soft_restart(&mut self) {
-        if self.window.is_none() {
-            // Pod was never started; leave it in Pending so run() can initialize it.
-            return;
-        }
-        self.set_status(WidgetStatus::Restarting);
-        if let Some(window) = &self.window {
-            window.reload();
-        }
-    }
-
-    fn run(&mut self, definition: &Widget) {
-        if self.status() != &WidgetStatus::Pending {
-            return;
-        }
-
-        self.set_status(WidgetStatus::Creating);
-        let window = match WidgetWebview::create(definition, &self.label, self.owner_hwnd) {
-            Ok(window) => window,
-            Err(err) => {
-                log::error!("Failed to create webview: {}", err);
-                self.set_status(WidgetStatus::CrashedOnCreation);
-                return;
-            }
-        };
-        self.set_status(WidgetStatus::Mounting);
-
-        let label = self.label.clone();
-        window.0.on_window_event(move |event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                // Defer window creation off the UI message-loop thread.
-                // Calling start_all_webviews() (→ WidgetWebview::create → builder.build)
-                // synchronously here triggers a re-entrant ZwUserDestroyWindow while the
-                // message pump is still inside the destruction handler, which causes the
-                // APPLICATION_HANG_ENDTASK_HungThreadIsIdle crash.
-                let label = label.clone();
-                std::thread::spawn(move || {
-                    WIDGET_MANAGER.deployments.get(&label.widget_id, |deploy| {
-                        deploy.kill_pod(&label);
-                        deploy.reconcile();
-                        // suspend_all() destroys every widget when game mode starts; respawning
-                        // here would bring them back on top of the game. resume_all() starts
-                        // them again once game mode ends.
-                        if !deploy.definition.lazy
-                            && !GAME_MODE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
-                        {
-                            deploy.start_all_webviews();
-                        }
-                    });
-                });
-            }
-        });
-
-        if definition.debug {
-            window.0.open_devtools();
-        }
-
+    fn attach_window(&mut self, window: WidgetWebview) {
         self.window = Some(window);
-        notify_widget_statuses_change();
+        self.set_status(WidgetStatus::Mounting);
         self.start_liveness_prove();
         self.start_memory_pressure_simulation();
     }
@@ -287,15 +569,9 @@ impl WidgetPod {
     }
 
     fn start_liveness_prove(&mut self) {
-        if let Some(window) = &self.window {
-            let live = self.live.clone();
-            window.0.listen("internal::liveness-pong", move |_event| {
-                live.notify_waiters();
-            });
-        }
-
         let live = self.live.clone();
         let label = self.label.clone();
+        let pod_generation = self.generation;
         let retries = self.retries.clone();
 
         let handle = get_tokio_handle().spawn(async move {
@@ -329,11 +605,7 @@ impl WidgetPod {
                         log::warn!("Liveness prove failed for {label} (attempt {}/{LIVENESS_PROVE_MAX_RETRIES}), reloading webview.", attempt + 1);
 
                         if attempt < LIVENESS_PROVE_MAX_RETRIES {
-                            WIDGET_MANAGER.deployments.get(&label.widget_id, |deployment| {
-                                deployment.pods.get(&label, |pod| {
-                                    pod.soft_restart();
-                                });
-                            });
+                            WIDGET_MANAGER.soft_restart_pod(&label, Some(pod_generation));
                         } else {
                             log::error!("Liveness prove failed for {label} too many times, giving up.");
                             let lang = rust_i18n::locale();
@@ -363,7 +635,7 @@ impl WidgetPod {
 
 impl Drop for WidgetPod {
     fn drop(&mut self) {
-        log::trace!(target: &self.label.decoded, "dropped");
+        log::trace!(target: &self.label.decoded, "dropped (gen={})", self.generation);
         if let Some(handle) = self.liveness_prove_handle.take() {
             handle.abort();
         }
@@ -371,4 +643,37 @@ impl Drop for WidgetPod {
             handle.abort();
         }
     }
+}
+
+/// Performs the out-of-lock webview creation and wires its event callbacks before committing it
+/// back into the pod. Safe to call without holding any deployment or pod locks.
+pub fn build_webview_for_claim(claim: &StartClaim) -> crate::error::Result<WidgetWebview> {
+    let window = WidgetWebview::create(&claim.definition, &claim.label, claim.owner_hwnd)?;
+
+    let live = claim.live.clone();
+    window
+        .inner
+        .listen("internal::liveness-pong", move |_event| {
+            live.notify_waiters();
+        });
+
+    let label = claim.label.clone();
+    let pod_generation = claim.generation;
+    let is_lazy = claim.definition.lazy;
+    window.inner.on_window_event(move |event| {
+        if let tauri::WindowEvent::Destroyed = event {
+            // Defer handoff and any replacement window creation off the UI message-loop thread
+            // to avoid re-entrant ZwUserDestroyWindow hangs.
+            let label = label.clone();
+            std::thread::spawn(move || {
+                WIDGET_MANAGER.handle_pod_destroyed(&label, pod_generation, is_lazy);
+            });
+        }
+    });
+
+    if claim.definition.debug {
+        window.inner.open_devtools();
+    }
+
+    Ok(window)
 }

@@ -84,6 +84,22 @@ export interface InitWidgetOptions {
   closeOnHide?: boolean;
 
   /**
+   * Delay in milliseconds before a hidden widget closes when `closeOnHide` is enabled.
+   *
+   * @default 30_000
+   */
+  closeOnHideDelayMs?: number;
+
+  /**
+   * Opts into backend-arbitrated idle closure (`RequestIdleClose`) instead of direct
+   * frontend `window.close()`, preventing close/click races on lazy popups.
+   * Leave `false` for widgets that rely on Tauri `CloseRequested` interception.
+   *
+   * @default false
+   */
+  arbitratedIdleClose?: boolean;
+
+  /**
    * Disables CSS animations when performance mode is set to "Extreme".
    *
    * Helps reduce rendering overhead on low-end systems or heavy workloads.

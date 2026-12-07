@@ -419,6 +419,15 @@ slu_commands_declaration! {
         @webview()
         @fallible()
         set_current_widget_status(status: WidgetStatus),
+    MarkWidgetReadyWithDocument =
+        @webview()
+        @fallible()
+        mark_widget_ready_with_document(document_id: String),
+    RequestIdleClose =
+        @webview()
+        @async()
+        @fallible()
+        request_idle_close(completed_triggers: Option<u64>, document_id: Option<String>) -> bool,
     GetSelfWindowId =
         @webview()
         @fallible()

@@ -114,48 +114,78 @@ export class Widget extends WidgetBasics {
       if (!visible) hoverDismissal.stop();
     });
 
-    this.onTrigger(async ({ desiredPosition, alignX, alignY, source, anchorRect }) => {
-      const hover = source === TriggerSource.Hover;
-      // Hovering again (e.g. another anchor) updates the popup instead of closing it.
-      if (toggleOnTrigger && !hover && this.visible) {
-        await this.hide();
-        return;
+    let triggerChain = Promise.resolve();
+
+    this.onTrigger((payload) => {
+      const hover = payload.source === TriggerSource.Hover;
+      // Only cancel a scheduled idle close when this trigger will open/refresh the popup
+      // (a toggle-hide on an already visible popup will hide and reschedule cleanly).
+      const trackedOpen = hover || !this.visible;
+      if (trackedOpen) {
+        this.beginOpeningTrigger();
       }
 
-      if (desiredPosition) {
-        const monitorPoint = anchorRect
-          ? {
-            x: (anchorRect.left + anchorRect.right) / 2,
-            y: (anchorRect.top + anchorRect.bottom) / 2,
+      triggerChain = triggerChain
+        .then(async () => {
+          const { desiredPosition, alignX, alignY, source, anchorRect } = payload;
+          const isHover = source === TriggerSource.Hover;
+          try {
+            // Hovering again (e.g. another anchor) updates the popup instead of closing it.
+            if (toggleOnTrigger && !isHover && this.visible) {
+              await this.hide();
+              return;
+            }
+
+            if (desiredPosition) {
+              const monitorPoint = anchorRect
+                ? {
+                  x: (anchorRect.left + anchorRect.right) / 2,
+                  y: (anchorRect.top + anchorRect.bottom) / 2,
+                }
+                : undefined;
+              await this.adjustAndSetPosition(
+                desiredPosition.x,
+                desiredPosition.y,
+                alignX,
+                alignY,
+                monitorPoint,
+              );
+            }
+
+            // On Windows `show()` also activates a focusable window: a hovered popup must leave the focus
+            // where it is, so the user can keep typing in their app.
+            if (focusable === isHover) {
+              focusable = !isHover;
+              await this.window.setFocusable(focusable);
+            }
+
+            // After positioning, re-run the autosizer to correct any size discrepancy. The trigger
+            // reads OPTIMISTIC_FRAME which may be stale: onResized events from prior async resizes
+            // can arrive before the trigger fires and roll back the optimistic size to an intermediate
+            // value. If the trigger then repositions with that stale size its SetSelfPosition call
+            // lands in the Win32 queue after the correct resize, overwriting it. Running execute()
+            // here detects the remaining diff and issues a corrective resize + position adjustment.
+            if (this.autoSize.enabled) {
+              await this.executeAutoSize();
+            }
+            await this.show();
+
+            if (isHover) {
+              hoverDismissal.start(anchorRect ?? null);
+            } else {
+              hoverDismissal.stop();
+              await this.focus();
+            }
+          } finally {
+            this.markTriggerCompleted();
+            if (trackedOpen) {
+              this.endOpeningTrigger();
+            }
           }
-          : undefined;
-        await this.adjustAndSetPosition(desiredPosition.x, desiredPosition.y, alignX, alignY, monitorPoint);
-      }
-
-      // On Windows `show()` also activates a focusable window: a hovered popup must leave the focus
-      // where it is, so the user can keep typing in their app.
-      if (focusable === hover) {
-        focusable = !hover;
-        await this.window.setFocusable(focusable);
-      }
-
-      // After positioning, re-run the autosizer to correct any size discrepancy. The trigger
-      // reads OPTIMISTIC_FRAME which may be stale: onResized events from prior async resizes
-      // can arrive before the trigger fires and roll back the optimistic size to an intermediate
-      // value. If the trigger then repositions with that stale size its SetSelfPosition call
-      // lands in the Win32 queue after the correct resize, overwriting it. Running execute()
-      // here detects the remaining diff and issues a corrective resize + position adjustment.
-      if (this.autoSize.enabled) {
-        await this.executeAutoSize();
-      }
-      await this.show();
-
-      if (hover) {
-        hoverDismissal.start(anchorRect ?? null);
-      } else {
-        hoverDismissal.stop();
-        await this.focus();
-      }
+        })
+        .catch((err) => {
+          console.error("Popup trigger failed:", err);
+        });
     });
   }
 
@@ -255,6 +285,16 @@ export class Widget extends WidgetBasics {
     await this.prepare();
 
     this._destroyOnHide = options.closeOnHide ?? this.def.lazy;
+    this._arbitratedIdleClose = options.arbitratedIdleClose ?? false;
+    if (this._arbitratedIdleClose) {
+      this._documentId = createDocumentId();
+      this.setActiveTriggerDocumentId(this._documentId);
+    } else {
+      this.setActiveTriggerDocumentId(null);
+    }
+    if (options.closeOnHideDelayMs !== undefined) {
+      this._closeOnHideDelayMs = options.closeOnHideDelayMs;
+    }
 
     if (options.normalizeDevicePixelRatio) {
       await this.normalizeDevicePixelRatio();
@@ -338,9 +378,23 @@ export class Widget extends WidgetBasics {
       await task;
     }
 
+    try {
+      // Guarantee `widget::triggered` is installed in Tauri's webview listener table before
+      // publishing Ready so the backend's first drained cold-start click is never dropped.
+      await this.ensureTriggerListenerReady();
+    } catch (err) {
+      this.runtimeState.ready = false;
+      throw err;
+    }
+
     globalThis.document.documentElement.dataset.widgetReady = "";
-    // this will mark the widget as ready, and send pending trigger event if exists
-    await invoke(SeelenCommand.SetCurrentWidgetStatus, { status: WidgetStatus.Ready });
+    if (this._arbitratedIdleClose && this._documentId) {
+      // Single atomic IPC: publishes document identity, marks Ready, resets per-document count once, and drains.
+      await invoke(SeelenCommand.MarkWidgetReadyWithDocument, { documentId: this._documentId });
+    } else {
+      // this will mark the widget as ready, and send pending trigger event if exists
+      await invoke(SeelenCommand.SetCurrentWidgetStatus, { status: WidgetStatus.Ready });
+    }
 
     if (show && !alreadyVisible) {
       await this.show();
@@ -475,6 +529,13 @@ function getDefinitionDefaultValues(definition: WidgetConfigDefinition): Record<
   }
 
   return config;
+}
+
+function createDocumentId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function decodeBase64Url(input: string): Uint8Array {

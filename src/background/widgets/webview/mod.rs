@@ -24,7 +24,10 @@ use crate::{
     utils::constants::SEELEN_COMMON,
 };
 
-pub struct WidgetWebview(pub tauri::WebviewWindow);
+pub struct WidgetWebview {
+    pub inner: tauri::WebviewWindow,
+    cached_hwnd: WindowHandle,
+}
 
 impl WidgetWebview {
     pub fn create(
@@ -117,18 +120,29 @@ impl WidgetWebview {
 
         // Widgets handle their own show/hide animations, avoid the ones from the system.
         imp::disable_system_transitions(&window).log_error();
-        Ok(Self(window))
+        let cached_hwnd = match imp::native_window(&window) {
+            Ok(native) => native.handle(),
+            Err(err) => {
+                // Clean up the unmanaged Tauri window explicitly so it never leaks on error.
+                let _ = window.destroy();
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            inner: window,
+            cached_hwnd,
+        })
     }
 
-    pub fn reload(&self) {
-        self.0.reload().log_error();
+    pub fn cached_hwnd(&self) -> WindowHandle {
+        self.cached_hwnd
     }
 
     /// Handle to the underlying webview, cheap to clone, safe to hold outside
     /// this struct's lifetime (unlike `WidgetWebview` itself, which destroys the
     /// native window on drop).
     pub fn handle(&self) -> tauri::WebviewWindow {
-        self.0.clone()
+        self.inner.clone()
     }
 }
 
@@ -141,6 +155,14 @@ pub fn start_z_order_guard() {
 /// Native window of a webview, to use the generic window operations on it.
 pub fn native_window(webview: &tauri::WebviewWindow) -> Result<Window> {
     imp::native_window(webview)
+}
+
+/// Checks whether two Tauri webview handles refer to the exact same native OS window.
+pub fn same_native_window(a: &tauri::WebviewWindow, b: &tauri::WebviewWindow) -> bool {
+    match (imp::native_window(a), imp::native_window(b)) {
+        (Ok(wa), Ok(wb)) => wa.handle() == wb.handle(),
+        _ => false,
+    }
 }
 
 /// Moves and resizes the webview window, redrawing its content.
@@ -174,13 +196,15 @@ pub fn simulate_memory_pressure(webview: &tauri::WebviewWindow) {
 
 impl Drop for WidgetWebview {
     fn drop(&mut self) {
-        // Only destroy if Tauri's manager still holds the window. When
-        // WindowEvent::Destroyed fires, Tauri has already removed it from the
-        // manager (get_webview_window returns None), so calling destroy() again
-        // would cause re-entrant ZwUserDestroyWindow → FATAL_USER_CALLBACK_EXCEPTION.
-        let label = self.0.label().to_owned();
-        if get_app_handle().get_webview_window(&label).is_some() {
-            let _ = self.0.destroy();
+        // Only destroy if Tauri's manager still holds this exact native window.
+        // Matching by handle (not only by label) prevents a late Drop from an older
+        // generation from destroying a newly created replacement with the same label,
+        // and avoids re-entrant ZwUserDestroyWindow after WindowEvent::Destroyed.
+        let label = self.inner.label().to_owned();
+        if let Some(current) = get_app_handle().get_webview_window(&label)
+            && same_native_window(&self.inner, &current)
+        {
+            let _ = self.inner.destroy();
         }
     }
 }
