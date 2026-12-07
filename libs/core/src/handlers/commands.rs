@@ -423,11 +423,22 @@ slu_commands_declaration! {
         @webview()
         @fallible()
         mark_widget_ready_with_document(document_id: String),
+    SetIdleCloseInhibited =
+        @webview()
+        @fallible()
+        set_idle_close_inhibited(document_id: String, inhibited: bool, seq: u64) -> bool,
     RequestIdleClose =
         @webview()
         @async()
         @fallible()
-        request_idle_close(completed_triggers: Option<u64>, document_id: Option<String>) -> bool,
+        request_idle_close(
+            #[cfg_attr(feature = "gen-binds", ts(optional = nullable))]
+            completed_triggers: Option<u64>,
+            #[cfg_attr(feature = "gen-binds", ts(optional = nullable))]
+            document_id: Option<String>,
+            #[cfg_attr(feature = "gen-binds", ts(optional = nullable))]
+            inhibit_seq: Option<u64>
+        ) -> bool,
     GetSelfWindowId =
         @webview()
         @fallible()

@@ -9,7 +9,9 @@ const root = document.getElementById("root")!;
 const widget = Widget.getCurrent();
 await widget.init({
   autoSizeByContent: root,
-  closeOnHide: false,
+  closeOnHide: true,
+  closeOnHideDelayMs: 60_000,
+  arbitratedIdleClose: true,
 });
 
 mount(App, {

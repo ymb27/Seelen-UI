@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { MediaDevice } from "@seelen-ui/lib/types";
-  import { invoke, SeelenCommand } from "@seelen-ui/lib";
+  import { invoke, SeelenCommand, Widget } from "@seelen-ui/lib";
   import Icon from "libs/ui/svelte/components/Icon/Icon.svelte";
   import { t } from "../i18n";
 
@@ -13,6 +13,10 @@
 
   async function onClickMultimedia() {
     if (!device.isDefaultMultimedia) {
+      const release = await Widget.getCurrent().acquireIdleCloseLease();
+      if (!release) {
+        return;
+      }
       try {
         await invoke(SeelenCommand.MediaSetDefaultDevice, {
           id: device.id,
@@ -24,12 +28,18 @@
         });
       } catch (e) {
         console.error(e);
+      } finally {
+        release();
       }
     }
   }
 
   async function onClickCommunications() {
     if (!device.isDefaultCommunications) {
+      const release = await Widget.getCurrent().acquireIdleCloseLease();
+      if (!release) {
+        return;
+      }
       try {
         await invoke(SeelenCommand.MediaSetDefaultDevice, {
           id: device.id,
@@ -37,6 +47,8 @@
         });
       } catch (e) {
         console.error(e);
+      } finally {
+        release();
       }
     }
   }

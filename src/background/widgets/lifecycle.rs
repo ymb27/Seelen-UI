@@ -74,6 +74,8 @@ impl PodLifecycleArbiter {
         slot.phase = SlotPhase::Pending;
         slot.handoff_claimed = false;
         slot.active_close = None;
+        slot.idle_close_inhibited = false;
+        slot.inhibit_seq = 0;
         slot.doc_epoch = slot.doc_epoch.saturating_add(1);
         slot.active_document_id = None;
         slot.emitted_triggers = 0;
@@ -106,6 +108,8 @@ impl PodLifecycleArbiter {
         }
         slot.phase = SlotPhase::Running;
         slot.active_close = None;
+        slot.idle_close_inhibited = false;
+        slot.inhibit_seq = 0;
         slot.doc_epoch = slot.doc_epoch.saturating_add(1);
         slot.active_document_id = None;
         slot.emitted_triggers = 0;
@@ -124,6 +128,8 @@ impl PodLifecycleArbiter {
         }
         slot.phase = SlotPhase::Running;
         slot.active_close = None;
+        slot.idle_close_inhibited = false;
+        slot.inhibit_seq = 0;
         slot.doc_epoch = slot.doc_epoch.saturating_add(1);
         slot.active_document_id = None;
         slot.emitted_triggers = 0;
@@ -234,6 +240,8 @@ impl PodLifecycleArbiter {
         slot.doc_epoch = slot.doc_epoch.saturating_add(1);
         slot.active_document_id = document_id;
         slot.emitted_triggers = 0;
+        slot.idle_close_inhibited = false;
+        slot.inhibit_seq = 0;
         let doc_epoch = slot.doc_epoch;
         let active_doc = slot.active_document_id.clone();
 
@@ -377,18 +385,100 @@ impl PodLifecycleArbiter {
         }
     }
 
+    /// Synchronizes a frontend idle-close inhibitor lease with the backend arbiter at the same
+    /// lock point as `decide_idle_close` and `commit_close_destroy`:
+    /// - When `inhibited == true`:
+    ///   - If the active generation/document is `Ready`/`Draining`/`Running`, marks it inhibited
+    ///     and returns `Granted`.
+    ///   - If it is `Closing` with `CloseAttemptState::Scheduled` (NOT yet committed to destroy),
+    ///     atomically cancels the unsubmitted close so the close worker's `commit_close_destroy`
+    ///     returns `false` and never destroys the window!
+    ///   - If `DestroySubmitted` or `handoff_claimed` (destruction already committed), returns
+    ///     `Rejected` so callers NEVER obtain a fake protection lease on a dying window.
+    /// - Enforces monotonic `seq` per document so out-of-order older IPCs cannot overwrite newer state.
+    pub fn set_idle_close_inhibited(
+        &mut self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+        document_id: &str,
+        inhibited: bool,
+        seq: u64,
+        now: Instant,
+    ) -> SetInhibitOutcome {
+        let Some(slot) = self.slots.get_mut(label) else {
+            return SetInhibitOutcome::Rejected;
+        };
+        if slot.active_generation != Some(generation)
+            || slot.active_document_id.as_deref() != Some(document_id)
+        {
+            return SetInhibitOutcome::Rejected;
+        }
+        if seq < slot.inhibit_seq {
+            return SetInhibitOutcome::IgnoredStale;
+        }
+
+        if inhibited {
+            if slot.handoff_claimed {
+                return SetInhibitOutcome::Rejected;
+            }
+            if slot.phase == SlotPhase::Closing {
+                let is_scheduled = slot
+                    .active_close
+                    .is_some_and(|c| c.state == CloseAttemptState::Scheduled);
+                if !is_scheduled {
+                    return SetInhibitOutcome::Rejected;
+                }
+                slot.inhibit_seq = seq;
+                slot.idle_close_inhibited = true;
+                slot.active_close = None;
+                if let Some(waiters) = self
+                    .pending_close_waiters
+                    .remove(&(label.clone(), generation))
+                {
+                    for waiter in waiters {
+                        let _ = waiter.send(false);
+                    }
+                }
+                let batch = std::mem::take(&mut slot.pending_triggers);
+                return if batch.is_empty() {
+                    slot.phase = SlotPhase::Ready;
+                    SetInhibitOutcome::Granted
+                } else {
+                    slot.phase = SlotPhase::Draining;
+                    slot.emitted_triggers =
+                        slot.emitted_triggers.saturating_add(batch.len() as u64);
+                    slot.trigger_grace_until = Some(now + FALLBACK_TRIGGER_CLOSE_GRACE_PERIOD);
+                    SetInhibitOutcome::GrantedCancelledCloseAndDrain {
+                        doc_epoch: slot.doc_epoch,
+                        document_id: slot.active_document_id.clone(),
+                        batch,
+                    }
+                };
+            }
+            slot.inhibit_seq = seq;
+            slot.idle_close_inhibited = true;
+            SetInhibitOutcome::Granted
+        } else {
+            slot.inhibit_seq = seq;
+            slot.idle_close_inhibited = false;
+            SetInhibitOutcome::Granted
+        }
+    }
+
     /// Single arbitration point for an opt-in idle-close request from a hidden widget.
-    /// Enforces exact document identity (`document_id == active_document_id` when bound) and
-    /// exact trigger completion equality (`completed_triggers == emitted_triggers`).
+    /// Enforces exact document identity (`document_id == active_document_id` when bound),
+    /// active inhibitor / `inhibit_seq` agreement, and exact trigger completion equality
+    /// (`completed_triggers == emitted_triggers`).
     /// Waiters are indexed by `(label, generation)` and ONLY settled `true` upon native Destroyed.
     #[allow(clippy::too_many_arguments)]
-    pub fn decide_idle_close(
+    pub fn decide_idle_close_with_inhibit_seq(
         &mut self,
         label: &WidgetWebviewLabel,
         generation: u64,
         is_visible: bool,
         completed_triggers: Option<u64>,
         document_id: Option<&str>,
+        inhibit_seq: Option<u64>,
         close_waiter: Option<oneshot::Sender<bool>>,
         now: Instant,
     ) -> IdleCloseDecision {
@@ -402,6 +492,9 @@ impl PodLifecycleArbiter {
             && document_id != Some(active_doc)
         {
             return IdleCloseDecision::RejectStale;
+        }
+        if slot.idle_close_inhibited || inhibit_seq.is_some_and(|seq| seq != slot.inhibit_seq) {
+            return IdleCloseDecision::RejectInhibited;
         }
         if slot.phase != SlotPhase::Ready {
             return IdleCloseDecision::RejectNotReady;
@@ -439,6 +532,30 @@ impl PodLifecycleArbiter {
             generation,
             close_token,
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_idle_close(
+        &mut self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+        is_visible: bool,
+        completed_triggers: Option<u64>,
+        document_id: Option<&str>,
+        close_waiter: Option<oneshot::Sender<bool>>,
+        now: Instant,
+    ) -> IdleCloseDecision {
+        self.decide_idle_close_with_inhibit_seq(
+            label,
+            generation,
+            is_visible,
+            completed_triggers,
+            document_id,
+            None,
+            close_waiter,
+            now,
+        )
     }
 
     /// Atomically commits a scheduled idle-close attempt right before invoking `webview.destroy()`
@@ -662,6 +779,8 @@ impl PodLifecycleArbiter {
         slot.phase = SlotPhase::Pending;
         slot.handoff_claimed = false;
         slot.active_close = None;
+        slot.idle_close_inhibited = false;
+        slot.inhibit_seq = 0;
         slot.doc_epoch = slot.doc_epoch.saturating_add(1);
         slot.active_document_id = None;
         slot.emitted_triggers = 0;
@@ -778,6 +897,8 @@ struct SlotState {
     handoff_claimed: bool,
     close_seq: u64,
     active_close: Option<ActiveClose>,
+    idle_close_inhibited: bool,
+    inhibit_seq: u64,
     doc_epoch: u64,
     active_document_id: Option<String>,
     emitted_triggers: u64,
@@ -855,9 +976,22 @@ pub enum TriggerDecision {
 pub enum IdleCloseDecision {
     ApproveClose { generation: u64, close_token: u64 },
     RejectStale,
+    RejectInhibited,
     RejectNotReady,
     RejectVisible,
     RejectTriggerInFlight,
+}
+
+#[derive(Debug)]
+pub enum SetInhibitOutcome {
+    Granted,
+    IgnoredStale,
+    Rejected,
+    GrantedCancelledCloseAndDrain {
+        doc_epoch: u64,
+        document_id: Option<String>,
+        batch: Vec<WidgetTriggerPayload>,
+    },
 }
 
 #[derive(Debug)]
@@ -1460,5 +1594,111 @@ mod tests {
         };
         assert_eq!(hbatch.len(), 1);
         assert_eq!(hbatch[0].desired_position.as_ref().unwrap().x, 30);
+    }
+
+    #[test]
+    fn inhibit_arbitrates_atomically_against_scheduled_and_submitted_idle_close() {
+        let mut arbiter = PodLifecycleArbiter::new();
+        let label = calendar_label();
+        let t0 = Instant::now();
+        let g1 = allocate_pod_generation();
+
+        arbiter.register_pod(&label, g1, None);
+        assert!(arbiter.claim_start_for_generation(&label, g1, 0));
+        arbiter.begin_ready_drain(&label, g1, Some("doc-1".to_string()), t0);
+
+        // 1. Inhibiting before decide_idle_close rejects close (and stale seq is also rejected).
+        assert!(matches!(
+            arbiter.set_idle_close_inhibited(&label, g1, "doc-1", true, 1, t0),
+            SetInhibitOutcome::Granted
+        ));
+        assert_eq!(
+            arbiter.decide_idle_close_with_inhibit_seq(
+                &label,
+                g1,
+                false,
+                Some(0),
+                Some("doc-1"),
+                Some(0),
+                None,
+                t0,
+            ),
+            IdleCloseDecision::RejectInhibited
+        );
+        // Releasing updates seq to 2; close with stale seq=0 still rejected, seq=2 approved.
+        assert!(matches!(
+            arbiter.set_idle_close_inhibited(&label, g1, "doc-1", false, 2, t0),
+            SetInhibitOutcome::Granted
+        ));
+        // Out-of-order older seq=1 cannot re-inhibit (handler maps IgnoredStale to false).
+        assert!(matches!(
+            arbiter.set_idle_close_inhibited(&label, g1, "doc-1", true, 1, t0),
+            SetInhibitOutcome::IgnoredStale
+        ));
+        // Wrong document_id or pre-Ready unregistered document is Rejected (handler returns false).
+        assert!(matches!(
+            arbiter.set_idle_close_inhibited(&label, g1, "doc-other", true, 99, t0),
+            SetInhibitOutcome::Rejected
+        ));
+        assert_eq!(
+            arbiter.decide_idle_close_with_inhibit_seq(
+                &label,
+                g1,
+                false,
+                Some(0),
+                Some("doc-1"),
+                Some(0),
+                None,
+                t0,
+            ),
+            IdleCloseDecision::RejectInhibited
+        );
+
+        // 2. Inhibiting AFTER decide_idle_close (Scheduled) but BEFORE commit_close_destroy cancels
+        //    the unsubmitted close atomically so worker's commit_close_destroy returns false!
+        let (tx, mut rx) = oneshot::channel();
+        let close_token = match arbiter.decide_idle_close_with_inhibit_seq(
+            &label,
+            g1,
+            false,
+            Some(0),
+            Some("doc-1"),
+            Some(2),
+            Some(tx),
+            t0,
+        ) {
+            IdleCloseDecision::ApproveClose { close_token, .. } => close_token,
+            other => panic!("expected ApproveClose, got {other:?}"),
+        };
+        assert!(matches!(
+            arbiter.set_idle_close_inhibited(&label, g1, "doc-1", true, 3, t0),
+            SetInhibitOutcome::Granted
+        ));
+        assert_eq!(rx.try_recv().ok(), Some(false));
+        assert!(!arbiter.commit_close_destroy(&label, g1, close_token));
+
+        // 3. Once commit_close_destroy has committed DestroySubmitted, acquiring a lease MUST be rejected!
+        assert!(matches!(
+            arbiter.set_idle_close_inhibited(&label, g1, "doc-1", false, 4, t0),
+            SetInhibitOutcome::Granted
+        ));
+        let close_token_2 = match arbiter.decide_idle_close_with_inhibit_seq(
+            &label,
+            g1,
+            false,
+            Some(0),
+            Some("doc-1"),
+            Some(4),
+            None,
+            t0,
+        ) {
+            IdleCloseDecision::ApproveClose { close_token, .. } => close_token,
+            other => panic!("expected ApproveClose, got {other:?}"),
+        };
+        assert!(arbiter.commit_close_destroy(&label, g1, close_token_2));
+        assert!(matches!(
+            arbiter.set_idle_close_inhibited(&label, g1, "doc-1", true, 5, t0),
+            SetInhibitOutcome::Rejected
+        ));
     }
 }

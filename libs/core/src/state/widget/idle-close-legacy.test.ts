@@ -98,6 +98,18 @@ test("non-opt-in overlay widget keeps legacy window.close and ignores repeated h
   // Mirror tooltip/state.svelte.ts registering an onTrigger listener that handles `{ show: false }`.
   widget.onTrigger(() => {});
 
+  // Non-arbitrated legacy lazy widgets must NOT close automatically after ready() without hide().
+  invokedCommands.length = 0;
+  await wait(70);
+  assert(
+    !invokedCommands.includes("plugin:window|close"),
+    "non-opt-in lazy widget must not close on ready() before hide() is ever called",
+  );
+  assertEquals(
+    invokedCommands.filter((cmd) => cmd === "request_idle_close"),
+    [],
+  );
+
   invokedCommands.length = 0;
   await widget.hide();
   await wait(10);

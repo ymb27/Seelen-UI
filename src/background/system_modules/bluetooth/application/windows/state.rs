@@ -216,24 +216,25 @@ impl BluetoothState {
             return Ok(());
         }
 
-        // Start scanning for unpaired classic Bluetooth devices
+        // Build and start BOTH enumerators before publishing either to `self`.
+        // If LE setup/start fails, `discovery_classic_enumerator` drops automatically
+        // (stopping its WinRT watcher) instead of leaving a leaked background scan.
         let classic_selector = BluetoothDevice::GetDeviceSelectorFromPairingState(false)?;
         let discovery_classic_enumerator =
             DeviceEnumerator::new(classic_selector.to_string(), |event| {
                 handle_device_event(event, BluetoothDeviceType::Classic)
             })?;
 
-        discovery_classic_enumerator.start()?;
-        self.discovery_classic_enumerator
-            .store(Some(Arc::new(discovery_classic_enumerator)));
-
-        // Start scanning for unpaired Bluetooth LE devices
         let le_selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(false)?;
         let discovery_le_enumerator = DeviceEnumerator::new(le_selector.to_string(), |event| {
             handle_device_event(event, BluetoothDeviceType::LowEnergy)
         })?;
 
+        discovery_classic_enumerator.start()?;
         discovery_le_enumerator.start()?;
+
+        self.discovery_classic_enumerator
+            .store(Some(Arc::new(discovery_classic_enumerator)));
         self.discovery_le_enumerator
             .store(Some(Arc::new(discovery_le_enumerator)));
 

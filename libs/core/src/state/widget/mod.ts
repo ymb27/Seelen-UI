@@ -391,6 +391,7 @@ export class Widget extends WidgetBasics {
     if (this._arbitratedIdleClose && this._documentId) {
       // Single atomic IPC: publishes document identity, marks Ready, resets per-document count once, and drains.
       await invoke(SeelenCommand.MarkWidgetReadyWithDocument, { documentId: this._documentId });
+      this.onArbitratedDocumentRegistered();
     } else {
       // this will mark the widget as ready, and send pending trigger event if exists
       await invoke(SeelenCommand.SetCurrentWidgetStatus, { status: WidgetStatus.Ready });
@@ -398,6 +399,11 @@ export class Widget extends WidgetBasics {
 
     if (show && !alreadyVisible) {
       await this.show();
+    } else if (!this._visible && this._destroyOnHide && this._arbitratedIdleClose) {
+      // Hidden arbitrated lazy popup (e.g. after session-unlock reload): arm idle-close TTL
+      // immediately so a reloaded hidden popup does not remain resident indefinitely.
+      // Legacy non-arbitrated lazy widgets (e.g. tooltip) preserve their hide-driven lifecycle.
+      this.scheduleIdleCloseIfHidden();
     }
   }
 

@@ -1,8 +1,9 @@
 <script lang="ts">
   import QRCode from "qrcode";
-  import { invoke, SeelenCommand } from "@seelen-ui/lib";
+  import { invoke, SeelenCommand, Widget } from "@seelen-ui/lib";
   import { HotspotState } from "@seelen-ui/lib/types";
   import Icon from "libs/ui/svelte/components/Icon/Icon.svelte";
+  import { HotspotToggleController } from "../networkAction";
   import { globalState } from "../state.svelte";
   import { t } from "../i18n";
 
@@ -15,10 +16,21 @@
   const hotspot = $derived(globalState.hotspot);
   const isOn = $derived(hotspot?.state === HotspotState.on);
   const isBusy = $derived(hotspot?.state === HotspotState.inTransition);
+  let toggling = $state(false);
+  const isDisabled = $derived(isBusy || toggling);
+
+  const toggleController = new HotspotToggleController((busy) => {
+    toggling = busy;
+  });
 
   async function toggleHotspot() {
-    if (!hotspot || isBusy) return;
-    await invoke(SeelenCommand.SetNetworkHotspotState, { enabled: !isOn });
+    await toggleController.toggle({
+      hasHotspot: Boolean(hotspot),
+      isBusy,
+      isOn,
+      acquireIdleCloseLease: () => Widget.getCurrent().acquireIdleCloseLease(),
+      setHotspotState: (enabled) => invoke(SeelenCommand.SetNetworkHotspotState, { enabled }),
+    });
   }
 
   let showPassword = $state(false);
@@ -60,7 +72,7 @@
       type="checkbox"
       data-skin="switch"
       checked={isOn}
-      disabled={isBusy}
+      disabled={isDisabled}
       onchange={toggleHotspot}
     />
   </div>

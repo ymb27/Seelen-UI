@@ -39,8 +39,8 @@ use crate::{
     widgets::{
         lifecycle::{
             CloseRollbackOutcome, CloseTimeoutOutcome, DrainContinueOutcome,
-            ExistingTriggerDecision, IdleCloseDecision, ReadyDrainOutcome, TriggerDecision,
-            WIDGET_LIFECYCLE,
+            ExistingTriggerDecision, IdleCloseDecision, ReadyDrainOutcome, SetInhibitOutcome,
+            TriggerDecision, WIDGET_LIFECYCLE,
         },
         manager::{GAME_MODE_ACTIVE, WIDGET_MANAGER, schedule_taskbar_popup_prewarm},
         webview::WidgetWebviewLabel,
@@ -614,10 +614,58 @@ impl crate::tauri_handlers::Handlers {
         handle_widget_ready(webview, Some(document_id))
     }
 
+    pub fn set_idle_close_inhibited(
+        webview: tauri::WebviewWindow,
+        document_id: String,
+        inhibited: bool,
+        seq: u64,
+    ) -> Result<bool> {
+        let label = WidgetWebviewLabel::try_from_raw(webview.label())?;
+        let Ok(caller_window) = webview::native_window(&webview) else {
+            return Ok(false);
+        };
+        let Some(generation) =
+            WIDGET_MANAGER.pod_generation_for_hwnd(&label, caller_window.handle())
+        else {
+            return Ok(false);
+        };
+
+        let suspend_epoch = WIDGET_MANAGER.current_suspend_epoch();
+        // Bind outcome into a local so `TracedMutexGuard` drops BEFORE any trigger drain.
+        let outcome = WIDGET_LIFECYCLE.lock().set_idle_close_inhibited(
+            &label,
+            generation,
+            &document_id,
+            inhibited,
+            seq,
+            Instant::now(),
+        );
+        match outcome {
+            SetInhibitOutcome::Granted => Ok(true),
+            SetInhibitOutcome::GrantedCancelledCloseAndDrain {
+                doc_epoch,
+                document_id,
+                batch,
+            } => {
+                let _ = drain_pending_triggers(
+                    &label,
+                    generation,
+                    doc_epoch,
+                    suspend_epoch,
+                    document_id,
+                    batch,
+                );
+                Ok(true)
+            }
+            SetInhibitOutcome::IgnoredStale | SetInhibitOutcome::Rejected => Ok(false),
+        }
+    }
+
     pub async fn request_idle_close(
         webview: tauri::WebviewWindow,
         completed_triggers: Option<u64>,
         document_id: Option<String>,
+        inhibit_seq: Option<u64>,
     ) -> Result<bool> {
         let label = WidgetWebviewLabel::try_from_raw(webview.label())?;
         let Ok(caller_window) = webview::native_window(&webview) else {
@@ -634,12 +682,13 @@ impl crate::tauri_handlers::Handlers {
         let suspend_epoch = WIDGET_MANAGER.current_suspend_epoch();
         let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
 
-        let decision = WIDGET_LIFECYCLE.lock().decide_idle_close(
+        let decision = WIDGET_LIFECYCLE.lock().decide_idle_close_with_inhibit_seq(
             &label,
             generation,
             is_visible,
             completed_triggers,
             document_id.as_deref(),
+            inhibit_seq,
             Some(tx),
             Instant::now(),
         );

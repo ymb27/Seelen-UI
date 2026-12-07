@@ -1,11 +1,12 @@
 <script lang="ts">
   import type { WlanBssEntry } from "@seelen-ui/lib/types";
-  import { invoke, SeelenCommand } from "@seelen-ui/lib";
+  import { invoke, SeelenCommand, Widget } from "@seelen-ui/lib";
   import { untrack } from "svelte";
   import Icon from "libs/ui/svelte/components/Icon/Icon.svelte";
   import type { IconName } from "libs/ui/icons";
   import { t } from "../i18n";
   import { useTransition } from "libs/ui/svelte/utils/hooks.svelte";
+  import { runWlanConnectionSnapshot, snapshotWlanConnectionAction } from "../networkAction";
   import { globalState } from "../state.svelte";
 
   interface Props {
@@ -60,30 +61,24 @@
   });
 
   function onConnection() {
+    if (transition.loading) return;
+    const snapshot = snapshotWlanConnectionAction({
+      connected: entry.connected,
+      known: entry.known,
+      entrySsid: entry.ssid,
+      showFields,
+      ssid,
+      password,
+    });
     transition.start(async () => {
-      if (entry.connected) {
-        await invoke(SeelenCommand.WlanDisconnect);
-        return;
-      }
-
-      // Known networks: try with saved credentials first; on failure ask for password
-      if (!showFields && entry.known && entry.ssid) {
-        const success = await invoke(SeelenCommand.WlanConnect, {
-          ssid: entry.ssid,
-          password: null,
-          hidden: false,
-        });
-        forceShowFields = !success;
-        return;
-      }
-
-      // Unknown / secured networks: user must provide credentials
-      const success = await invoke(SeelenCommand.WlanConnect, {
-        ssid,
-        password: password || null,
-        hidden: !entry.ssid,
+      await runWlanConnectionSnapshot(snapshot, {
+        acquireIdleCloseLease: () => Widget.getCurrent().acquireIdleCloseLease(),
+        disconnect: () => invoke(SeelenCommand.WlanDisconnect),
+        connect: (args) => invoke(SeelenCommand.WlanConnect, args),
+        onKnownProfileResult: (success) => {
+          forceShowFields = !success;
+        },
       });
-      if (!success) throw new Error("Connection failed");
     });
   }
 
@@ -92,10 +87,18 @@
   }
 
   function onForget() {
-    if (!entry.ssid) return;
+    if (transition.loading || !entry.ssid) return;
     const ssid = entry.ssid;
     transition.start(async () => {
-      await invoke(SeelenCommand.WlanForget, { ssid });
+      const release = await Widget.getCurrent().acquireIdleCloseLease();
+      if (!release) {
+        return;
+      }
+      try {
+        await invoke(SeelenCommand.WlanForget, { ssid });
+      } finally {
+        release();
+      }
     });
   }
 

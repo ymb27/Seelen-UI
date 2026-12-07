@@ -14,6 +14,13 @@ export class Widget_4 extends Widget_3 {
   protected _documentId: string | null = null;
   protected _closeOnHideDelayMs = DEFAULT_IDLE_CLOSE_DELAY_MS;
   private _idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  private _idleCloseInhibitors = new Set<symbol>();
+  private _inhibitSeq = 0;
+  private _backendDocumentRegistered = false;
+  private _confirmedInhibitSeq = 0;
+  private _confirmedInhibited = false;
+  private _inhibitSyncChain: Promise<boolean> = Promise.resolve(true);
+  private _isHiding = false;
   private _openingTriggerCount = 0;
   private _completedTriggers = 0;
   /**
@@ -48,14 +55,146 @@ export class Widget_4 extends Widget_3 {
     this._completedTriggers++;
   }
 
+  private syncBackendInhibited(inhibited: boolean): Promise<boolean> {
+    const seq = ++this._inhibitSeq;
+    if (!this._arbitratedIdleClose || !this._documentId) {
+      return Promise.resolve(true);
+    }
+    const documentId = this._documentId;
+    const run = async (): Promise<boolean> => {
+      try {
+        const ok = await invoke(SeelenCommand.SetIdleCloseInhibited, {
+          documentId,
+          inhibited,
+          seq,
+        });
+        if (ok && this._backendDocumentRegistered) {
+          this._confirmedInhibitSeq = seq;
+          this._confirmedInhibited = inhibited;
+        }
+        return ok;
+      } catch (err) {
+        console.warn("SetIdleCloseInhibited failed:", err);
+        return false;
+      }
+    };
+    const next = this._inhibitSyncChain.then(run, run);
+    this._inhibitSyncChain = next;
+    return next;
+  }
+
+  /**
+   * Called immediately after `MarkWidgetReadyWithDocument` binds `this._documentId` on the backend
+   * (where backend resets `inhibit_seq = 0`, `idle_close_inhibited = false`). Reconciles any
+   * inhibitor leases acquired or released prior to `ready()` so backend seq stays in sync.
+   */
+  protected onArbitratedDocumentRegistered(): void {
+    this._backendDocumentRegistered = true;
+    this._confirmedInhibitSeq = 0;
+    this._confirmedInhibited = false;
+    if (this._idleCloseInhibitors.size > 0) {
+      void this.syncBackendInhibited(true);
+    } else if (this._inhibitSeq > 0) {
+      void this.syncBackendInhibited(false);
+    }
+  }
+
+  private releaseLease(lease: symbol): void {
+    if (!this._idleCloseInhibitors.delete(lease)) {
+      return;
+    }
+    if (this._idleCloseInhibitors.size > 0) {
+      return;
+    }
+    void this.syncBackendInhibited(false).finally(() => {
+      if (
+        this._idleCloseInhibitors.size === 0 &&
+        this._destroyOnHide &&
+        !this._visible &&
+        !this._isHiding &&
+        this._openingTriggerCount === 0
+      ) {
+        this.scheduleIdleClose(this._visibilityToken);
+      }
+    });
+  }
+
+  /**
+   * Synchronously acquires a reference-counted idle-close inhibitor lease (ideal for reactive
+   * UI state such as drafts or active scanning). Notifies the Rust backend arbiter immediately
+   * so any unsubmitted `Scheduled` idle close is cancelled atomically.
+   */
+  public inhibitIdleClose(): () => void {
+    const lease = Symbol("idle-close-inhibitor");
+    const wasEmpty = this._idleCloseInhibitors.size === 0;
+    this._idleCloseInhibitors.add(lease);
+    this.cancelScheduledClose();
+    if (wasEmpty || !this._confirmedInhibited) {
+      void this.syncBackendInhibited(true);
+    }
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.releaseLease(lease);
+    };
+  }
+
+  /**
+   * Acquires a backend-confirmed idle-close inhibitor lease before starting a multi-step or
+   * irreversible async operation. Shares a single atomic arbitration point with Rust's
+   * `decide_idle_close` / `commit_close_destroy`:
+   * - Returns an idempotent `release()` callback when protection is confirmed by Rust (cancelling
+   *   any unsubmitted `Scheduled` close atomically).
+   * - Returns `null` if the window has ALREADY committed native destruction (`DestroySubmitted`),
+   *   so callers never run half a mutation on a dying webview.
+   */
+  public async acquireIdleCloseLease(): Promise<(() => void) | null> {
+    const lease = Symbol("idle-close-confirmed-lease");
+    this._idleCloseInhibitors.add(lease);
+    this.cancelScheduledClose();
+    const granted = await this.syncBackendInhibited(true);
+    if (!granted) {
+      this.releaseLease(lease);
+      return null;
+    }
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.releaseLease(lease);
+    };
+  }
+
+  /** Arms idle-close TTL after `ready()` when a lazy widget loads/reloads while hidden. */
+  protected scheduleIdleCloseIfHidden(): void {
+    if (!this._destroyOnHide || this._visible || this._isHiding || this._openingTriggerCount > 0) {
+      return;
+    }
+    if (this._idleCloseInhibitors.size > 0) {
+      void this.syncBackendInhibited(true);
+      return;
+    }
+    this.scheduleIdleClose(this._visibilityToken);
+  }
+
   private scheduleIdleClose(expectedToken: number): void {
     this.cancelScheduledClose();
+    if (this._idleCloseInhibitors.size > 0) {
+      return;
+    }
     const delayMs = Math.max(0, this._closeOnHideDelayMs);
     this._idleCloseTimer = setTimeout(() => {
       this._idleCloseTimer = null;
       if (
         this._visible ||
+        this._isHiding ||
         this._openingTriggerCount > 0 ||
+        this._idleCloseInhibitors.size > 0 ||
         expectedToken !== this._visibilityToken
       ) {
         return;
@@ -66,7 +205,11 @@ export class Widget_4 extends Widget_3 {
         // for widgets that have not opted into backend-arbitrated idle closure.
         void (async (): Promise<void> => {
           const window = getCurrentWindow();
-          if (!(await window.isVisible()) && expectedToken === this._visibilityToken) {
+          if (
+            !(await window.isVisible()) &&
+            expectedToken === this._visibilityToken &&
+            this._idleCloseInhibitors.size === 0
+          ) {
             await window.close();
           }
         })().catch((err) => {
@@ -75,28 +218,63 @@ export class Widget_4 extends Widget_3 {
         return;
       }
 
-      // Delegate close arbitration to the Rust backend with the exact document identity and
-      // completed trigger count so pre-reload documents or in-flight opens are rejected.
-      void invoke(SeelenCommand.RequestIdleClose, {
-        completedTriggers: this._completedTriggers,
-        documentId: this._documentId,
-      })
-        .then((closed) => {
+      // Delegate close arbitration to the Rust backend with the exact document identity,
+      // completed trigger count, and inhibitor seq so in-flight opens or leases are never raced.
+      void (async (): Promise<void> => {
+        await this._inhibitSyncChain;
+        if (
+          !this._destroyOnHide ||
+          this._visible ||
+          this._isHiding ||
+          this._openingTriggerCount > 0 ||
+          this._idleCloseInhibitors.size > 0 ||
+          expectedToken !== this._visibilityToken
+        ) {
+          return;
+        }
+
+        // Reconcile any unconfirmed release (e.g. lost IPC or pre-Ready lease) before asking
+        // the backend arbiter to close, so seq drift never causes permanent rejection.
+        if (this._confirmedInhibited || this._confirmedInhibitSeq !== this._inhibitSeq) {
+          const synced = await this.syncBackendInhibited(false);
           if (
-            !closed &&
-            this._destroyOnHide &&
-            !this._visible &&
-            this._openingTriggerCount === 0 &&
-            expectedToken === this._visibilityToken
+            !this._destroyOnHide ||
+            this._visible ||
+            this._isHiding ||
+            this._openingTriggerCount > 0 ||
+            this._idleCloseInhibitors.size > 0 ||
+            expectedToken !== this._visibilityToken
           ) {
-            // Backend declined or rolled back a failed destroy; retry after another idle window
-            // so a hidden widget does not remain resident forever.
-            this.scheduleIdleClose(expectedToken);
+            return;
           }
-        })
-        .catch((err) => {
-          console.warn("RequestIdleClose failed:", err);
+          if (!synced) {
+            this.scheduleIdleClose(expectedToken);
+            return;
+          }
+        }
+
+        const closed = await invoke(SeelenCommand.RequestIdleClose, {
+          completedTriggers: this._completedTriggers,
+          documentId: this._documentId,
+          inhibitSeq: this._inhibitSeq,
         });
+        if (
+          !closed &&
+          this._destroyOnHide &&
+          !this._visible &&
+          !this._isHiding &&
+          this._openingTriggerCount === 0 &&
+          this._idleCloseInhibitors.size === 0 &&
+          expectedToken === this._visibilityToken
+        ) {
+          // Backend declined or rolled back a failed destroy; invalidate cached sync state so
+          // the next retry explicitly reconciles uninhibited state before retrying close.
+          this._confirmedInhibitSeq = -1;
+          this.scheduleIdleClose(expectedToken);
+        }
+      })().catch((err) => {
+        console.warn("RequestIdleClose failed:", err);
+      });
     }, delayMs);
   }
 
@@ -128,6 +306,7 @@ export class Widget_4 extends Widget_3 {
 
   public async show(): Promise<void> {
     const token = ++this._visibilityToken;
+    this._isHiding = false;
     // Start the CSS transition before the native window becomes visible.
     delete globalThis.document.documentElement.dataset.widgetHidden;
     this.setVisible(true);
@@ -141,17 +320,28 @@ export class Widget_4 extends Widget_3 {
 
   public async hide(): Promise<void> {
     const token = ++this._visibilityToken;
+    this._isHiding = true;
     this.cancelScheduledClose();
     globalThis.document.documentElement.dataset.widgetHidden = "";
     this.setVisible(false);
 
-    await this.waitHideAnimations();
-    if (token !== this._visibilityToken) {
-      return;
+    try {
+      await this.waitHideAnimations();
+      if (token !== this._visibilityToken) {
+        return;
+      }
+      await this.window.hide();
+    } finally {
+      if (token === this._visibilityToken) {
+        this._isHiding = false;
+      }
     }
-    await this.window.hide();
     // a show() may have been called while the window was hiding, don't schedule the close.
-    if (this._destroyOnHide && token === this._visibilityToken) {
+    if (
+      this._destroyOnHide &&
+      token === this._visibilityToken &&
+      this._idleCloseInhibitors.size === 0
+    ) {
       this.scheduleIdleClose(token);
     }
   }

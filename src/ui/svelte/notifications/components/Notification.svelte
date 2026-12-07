@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invoke, SeelenCommand } from "@seelen-ui/lib";
+  import { invoke, SeelenCommand, Widget } from "@seelen-ui/lib";
   import type {
     AppNotification,
     ToastActionActivationType,
@@ -19,6 +19,18 @@
   let { notification, onClose }: Props = $props();
 
   let inputData = $state<Record<string, string>>({});
+  let activating = $state(false);
+
+  const hasUnsentInput = $derived(
+    Object.values(inputData).some((value) => value.trim().length > 0),
+  );
+
+  // Preserve unsent inline quick-reply drafts across focus loss; Svelte tears down the
+  // inhibitor automatically when the draft clears or the notification unmounts.
+  $effect(() => {
+    if (!hasUnsentInput) return;
+    return Widget.getCurrent().inhibitIdleClose();
+  });
 
   const toastContent = $derived(splitToastContent(notification));
   const logoImage = $derived(toastContent.logoImage);
@@ -27,20 +39,40 @@
   const actions = $derived(toastContent.actions);
 
   function handleInputChange(key: string, value: string) {
+    if (activating) return;
     inputData = { ...inputData, [key]: value };
   }
 
   async function handleAction(args: string, method: ToastActionActivationType) {
+    if (activating) return;
+    activating = true;
+    const release = await Widget.getCurrent().acquireIdleCloseLease();
+    if (!release) {
+      activating = false;
+      return;
+    }
+    const submittedInput = { ...inputData };
     try {
       await invoke(SeelenCommand.ActivateNotification, {
         id: notification.id,
         umid: notification.appUmid,
         args,
         activationType: method,
-        inputData,
+        inputData: submittedInput,
       });
+      // Only clear fields whose values still match what was submitted so any newer edits are preserved.
+      const remaining: Record<string, string> = {};
+      for (const [key, value] of Object.entries(inputData)) {
+        if (submittedInput[key] !== value) {
+          remaining[key] = value;
+        }
+      }
+      inputData = remaining;
     } catch (error) {
       console.error("Failed to handle notification action:", error);
+    } finally {
+      activating = false;
+      release();
     }
   }
 
@@ -95,6 +127,7 @@
   tabindex="0"
   onclick={handleNotificationClick}
   onkeydown={(e) => {
+    if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       handleNotificationClick();
     }
@@ -168,16 +201,20 @@
             <input
               type="text"
               data-skin="default"
+              disabled={activating}
               placeholder={input["@placeHolderContent"] || ""}
               value={inputData[input["@id"]] || ""}
               onclick={(e) => e.stopPropagation()}
+              onkeydown={(e) => e.stopPropagation()}
               oninput={(e) => handleInputChange(input["@id"], e.currentTarget.value)}
             />
           {:else if input["@type"] === "Selection"}
             <select
               data-skin="default"
+              disabled={activating}
               value={inputData[input["@id"]]}
               onclick={(e) => e.stopPropagation()}
+              onkeydown={(e) => e.stopPropagation()}
               onchange={(e) => handleInputChange(input["@id"], e.currentTarget.value)}
               placeholder={input["@placeHolderContent"]}
             >
@@ -191,11 +228,13 @@
           {#if action["@placement"] !== "ContextMenu"}
             <button
               data-skin="default"
+              disabled={activating}
               title={action["@hint-toolTip"] || ""}
               onclick={(e) => {
                 e.stopPropagation();
                 handleAction(action["@arguments"], action["@activationType"]);
               }}
+              onkeydown={(e) => e.stopPropagation()}
             >
               {action["@content"]}
             </button>

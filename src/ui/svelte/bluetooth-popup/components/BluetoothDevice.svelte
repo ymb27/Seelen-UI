@@ -1,9 +1,11 @@
 <script lang="ts">
   import type { BluetoothDevice, DevicePairingNeededAction } from "@seelen-ui/lib/types";
-  import { invoke, SeelenCommand } from "@seelen-ui/lib";
+  import { invoke, SeelenCommand, Widget } from "@seelen-ui/lib";
+  import { onDestroy } from "svelte";
   import Icon from "libs/ui/svelte/components/Icon/Icon.svelte";
   import { t } from "../i18n";
   import { getBatteryIconName, getIconNameForBTDevice } from "libs/ui/svelte/utils/bluetoothIcons";
+  import { BluetoothDeviceActionController } from "../pairingGuard";
   import { BluetoothOperation, globalState } from "../state.svelte";
 
   interface Props {
@@ -12,105 +14,94 @@
   let { device }: Props = $props();
 
   let selected = $derived(globalState.selectedDeviceId === device.id);
-  let loading = $derived(globalState.loadingDeviceId === device.id);
+  let loading = $derived(globalState.isDeviceLoading(device.id));
+  let loadingOperation = $derived(globalState.getDeviceLoadingOperation(device.id));
   let error = $state<unknown>(null);
 
   let pairingAction = $state<DevicePairingNeededAction | null>(null);
+  let activePairingToken: number | null = null;
 
   let pinInput = $state("");
   let usernameInput = $state("");
   let passwordInput = $state("");
+  let destroyed = false;
+
+  const actions = new BluetoothDeviceActionController<BluetoothOperation, DevicePairingNeededAction>({
+    tracker: globalState.operationTracker,
+    pairingOp: BluetoothOperation.Pairing,
+    acquireIdleCloseLease: () => Widget.getCurrent().acquireIdleCloseLease(),
+    inhibitIdleClose: () => Widget.getCurrent().inhibitIdleClose(),
+    requestPair: (id) => invoke(SeelenCommand.RequestPairBluetoothDevice, { id }),
+    confirmPairing: (id, answer) => invoke(SeelenCommand.ConfirmBluetoothDevicePairing, { id, answer }),
+    getPairingAction: () => pairingAction,
+    getActivePairingToken: () => activePairingToken,
+    setPairingState: (action, token) => {
+      pairingAction = action;
+      activePairingToken = token;
+    },
+    clearInputs: () => {
+      pinInput = "";
+      usernameInput = "";
+      passwordInput = "";
+    },
+    isInactive: () => destroyed || !selected,
+    onError: (err) => {
+      if (err !== null) {
+        console.error(err);
+      }
+      error = err;
+    },
+    onCancelError: (err) => {
+      console.error("Cancel pairing error:", err);
+    },
+  });
 
   $effect(() => {
     if (!selected) {
-      handleCancelPair();
+      void handleCancelPair();
       error = null;
     }
   });
 
-  async function withLoading(operation: BluetoothOperation, fn: () => Promise<void>) {
-    globalState.loadingDeviceId = device.id;
-    globalState.loadingOperation = operation;
-    error = null;
-    try {
-      await fn();
-    } catch (e) {
-      console.error(e);
-      error = e;
-    } finally {
-      if (globalState.loadingDeviceId === device.id) {
-        globalState.loadingDeviceId = null;
-        globalState.loadingOperation = null;
-      }
+  onDestroy(() => {
+    destroyed = true;
+    if (pairingAction || activePairingToken !== null) {
+      void handleCancelPair();
     }
-  }
+  });
 
   async function handleConnect() {
-    await withLoading(BluetoothOperation.Connecting, async () => {
-      await invoke(SeelenCommand.ConnectBluetoothDevice, { id: device.id });
+    const id = device.id;
+    await actions.runOperation(id, BluetoothOperation.Connecting, async () => {
+      await invoke(SeelenCommand.ConnectBluetoothDevice, { id });
     });
   }
 
   async function handleDisconnect() {
-    await withLoading(BluetoothOperation.Disconnecting, async () => {
-      await invoke(SeelenCommand.DisconnectBluetoothDevice, { id: device.id });
+    const id = device.id;
+    await actions.runOperation(id, BluetoothOperation.Disconnecting, async () => {
+      await invoke(SeelenCommand.DisconnectBluetoothDevice, { id });
     });
   }
 
   async function handleForget() {
-    await withLoading(BluetoothOperation.Unpairing, async () => {
-      await invoke(SeelenCommand.ForgetBluetoothDevice, { id: device.id });
+    const id = device.id;
+    await actions.runOperation(id, BluetoothOperation.Unpairing, async () => {
+      await invoke(SeelenCommand.ForgetBluetoothDevice, { id });
     });
   }
 
   async function handleTriggerPair() {
-    if (pairingAction) {
-      await withLoading(BluetoothOperation.Pairing, async () => {
-        await invoke(SeelenCommand.ConfirmBluetoothDevicePairing, {
-          id: device.id,
-          answer: {
-            accept: true,
-            pin: pinInput || null,
-            username: usernameInput || null,
-            password: passwordInput || null,
-            address: null,
-          },
-        });
-        pairingAction = null;
-      });
-    } else {
-      await withLoading(BluetoothOperation.Pairing, async () => {
-        pairingAction = await invoke(SeelenCommand.RequestPairBluetoothDevice, {
-          id: device.id,
-        });
-      });
-    }
-
-    pinInput = "";
-    usernameInput = "";
-    passwordInput = "";
+    await actions.triggerPair({
+      deviceId: device.id,
+      pin: pinInput || null,
+      username: usernameInput || null,
+      password: passwordInput || null,
+    });
   }
 
   async function handleCancelPair() {
-    if (pairingAction) {
-      await invoke(SeelenCommand.ConfirmBluetoothDevicePairing, {
-        id: device.id,
-        answer: {
-          accept: false,
-          pin: null,
-          username: null,
-          password: null,
-          address: null,
-        },
-      }).catch((e) => {
-        console.error("Cancel pairing error:", e);
-      });
-    }
-
-    pairingAction = null;
-    pinInput = "";
-    usernameInput = "";
-    passwordInput = "";
+    await actions.cancelPair(device.id);
   }
 
   function getPairingMessage(): string {
@@ -221,7 +212,7 @@
 
   {#if selected}
     {#if loading}
-      <div class="bt-device-loading">{$t(globalState.loadingOperation ?? "pairing")}</div>
+      <div class="bt-device-loading">{$t(loadingOperation ?? "pairing")}</div>
     {/if}
 
     {#if showPairingFields()}

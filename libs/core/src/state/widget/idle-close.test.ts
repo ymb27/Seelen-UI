@@ -13,8 +13,15 @@ const triggerListenRejectDelayMs = 20;
 const triggerListenResolveDelayMs = 30;
 const invokedCommands: string[] = [];
 const idleCloseArgs: Array<Record<string, unknown> | undefined> = [];
+const inhibitArgs: Array<Record<string, unknown> | undefined> = [];
 const dataset: Record<string, string> = {};
 let nextIdleCloseResults: boolean[] = [true];
+let nextInhibitResults: boolean[] = [];
+let statefulArbiterMode = false;
+let backendReadyDocId: string | null = null;
+let backendInhibited = false;
+let backendInhibitSeq = 0;
+let failNextInhibitFalse = false;
 
 const testWindow = {
   metadata: {
@@ -73,6 +80,9 @@ const testWindow = {
     }
     if (command === "mark_widget_ready_with_document") {
       registeredDocumentId = String(args?.documentId ?? "");
+      backendReadyDocId = registeredDocumentId;
+      backendInhibited = false;
+      backendInhibitSeq = 0;
       return Promise.resolve();
     }
     if (command === "plugin:window|is_visible") return Promise.resolve(false);
@@ -88,8 +98,41 @@ const testWindow = {
     if (command === "plugin:window|set_focusable" || command === "plugin:window|set_resizable") {
       return Promise.resolve();
     }
+    if (command === "set_idle_close_inhibited") {
+      inhibitArgs.push(args);
+      if (statefulArbiterMode) {
+        const docId = String(args?.documentId ?? "");
+        const inhibited = Boolean(args?.inhibited);
+        const seq = Number(args?.seq ?? 0);
+        if (!inhibited && failNextInhibitFalse) {
+          failNextInhibitFalse = false;
+          return Promise.reject(new Error("simulated lost release confirmation"));
+        }
+        if (backendReadyDocId !== docId) {
+          return Promise.resolve(false);
+        }
+        if (seq < backendInhibitSeq) {
+          return Promise.resolve(false);
+        }
+        backendInhibitSeq = seq;
+        backendInhibited = inhibited;
+        return Promise.resolve(true);
+      }
+      return Promise.resolve(nextInhibitResults.length > 0 ? nextInhibitResults.shift()! : true);
+    }
     if (command === "request_idle_close") {
       idleCloseArgs.push(args);
+      if (statefulArbiterMode) {
+        const docId = args?.documentId ? String(args.documentId) : null;
+        const seq = args?.inhibitSeq == null ? null : Number(args.inhibitSeq);
+        if (docId !== backendReadyDocId) {
+          return Promise.resolve(false);
+        }
+        if (backendInhibited || (seq !== null && seq !== backendInhibitSeq)) {
+          return Promise.resolve(false);
+        }
+        return Promise.resolve(true);
+      }
       return Promise.resolve(nextIdleCloseResults.shift() ?? true);
     }
     if (command === "get_self_window_handle") return Promise.resolve("42");
@@ -132,6 +175,19 @@ Object.assign(globalThis, {
 });
 
 const { Widget } = await import("./mod.ts");
+const { invoke: coreInvoke, SeelenCommand: CoreSeelenCommand } = await import("../../handlers/mod.ts");
+
+// Compile-time backward-compatibility guard: legacy 2-field RequestIdleClose calls without
+// `inhibitSeq` must continue to type-check without TS2345.
+const _legacyTwoFieldRequestIdleCloseCheck = (
+  completedTriggers: number | null,
+  documentId: string | null,
+): Promise<boolean> =>
+  coreInvoke(CoreSeelenCommand.RequestIdleClose, {
+    completedTriggers,
+    documentId,
+  });
+void _legacyTwoFieldRequestIdleCloseCheck;
 const channel = {
   subscribe(): Promise<() => void> {
     return Promise.resolve(() => {});
@@ -205,7 +261,18 @@ test("opt-in arbitrated idle close retries on decline and serializes consecutive
     }
   };
 
-  // 0. First cold-start drained click right after Ready opens the popup and records completedTriggers=1.
+  // 0. Hidden-reload case: `ready()` while hidden (no click, no `hide()`) arms TTL and fires `request_idle_close`.
+  invokedCommands.length = 0;
+  idleCloseArgs.length = 0;
+  nextIdleCloseResults = [true];
+  await wait(90);
+  assertEquals(
+    idleCloseArgs,
+    [{ completedTriggers: 0, documentId: registeredDocumentId, inhibitSeq: 0 }],
+    "hidden lazy widget after ready() (e.g. session-unlock reload) must arm TTL and request close",
+  );
+
+  // 0b. First cold-start drained click right after Ready opens the popup and records completedTriggers=1.
   invokedCommands.length = 0;
   idleCloseArgs.length = 0;
   nextIdleCloseResults = [true];
@@ -214,7 +281,9 @@ test("opt-in arbitrated idle close retries on decline and serializes consecutive
   assertEquals(widget.visible, true, "first drained cold-start click must open popup");
   await widget.hide();
   await wait(90);
-  assertEquals(idleCloseArgs, [{ completedTriggers: 1, documentId: registeredDocumentId }]);
+  assertEquals(idleCloseArgs, [
+    { completedTriggers: 1, documentId: registeredDocumentId, inhibitSeq: 0 },
+  ]);
 
   // 1. Declined first request_idle_close reschedules automatically until approved, sending exact completedTriggers + documentId.
   invokedCommands.length = 0;
@@ -228,8 +297,8 @@ test("opt-in arbitrated idle close retries on decline and serializes consecutive
     "expected retry after initial false response",
   );
   assertEquals(idleCloseArgs, [
-    { completedTriggers: 1, documentId: registeredDocumentId },
-    { completedTriggers: 1, documentId: registeredDocumentId },
+    { completedTriggers: 1, documentId: registeredDocumentId, inhibitSeq: 0 },
+    { completedTriggers: 1, documentId: registeredDocumentId, inhibitSeq: 1 },
   ]);
   assert(!invokedCommands.includes("plugin:window|close"), "opt-in popup must not call bare window.close");
 
@@ -246,7 +315,9 @@ test("opt-in arbitrated idle close retries on decline and serializes consecutive
   );
   assertEquals(visOps, ["plugin:window|show", "plugin:window|hide"]);
   assertEquals(widget.visible, false);
-  assertEquals(idleCloseArgs, [{ completedTriggers: 3, documentId: registeredDocumentId }]);
+  assertEquals(idleCloseArgs, [
+    { completedTriggers: 3, documentId: registeredDocumentId, inhibitSeq: 1 },
+  ]);
 
   // 3. Incoming open trigger before TTL cancels the pending idle close.
   invokedCommands.length = 0;
@@ -324,6 +395,173 @@ test("opt-in arbitrated idle close retries on decline and serializes consecutive
     assertEquals(unlistenedCount, 0, "unlistened callback must be skipped");
   } finally {
     unsubSdk1();
+  }
+  // Wait for step 4's toggle-hide click to finish before starting lease tests.
+  await wait(20);
+  assertEquals(widget.visible, false);
+
+  // 5. Reference-counted `inhibitIdleClose()` leases block TTL across hide and reschedule only
+  //    when the last active lease releases (with idempotent release calls).
+  invokedCommands.length = 0;
+  idleCloseArgs.length = 0;
+  nextIdleCloseResults = [true];
+  const releaseLeaseA = widget.inhibitIdleClose();
+  const releaseLeaseB = widget.inhibitIdleClose();
+  await widget.hide();
+  await wait(110);
+  assertEquals(
+    invokedCommands.filter((cmd) => cmd === "request_idle_close"),
+    [],
+    "active idle-close leases must prevent TTL close while hidden",
+  );
+  // Releasing lease A twice must NOT drop lease B.
+  releaseLeaseA();
+  releaseLeaseA();
+  await wait(90);
+  assertEquals(
+    invokedCommands.filter((cmd) => cmd === "request_idle_close"),
+    [],
+    "duplicate release of lease A must not clear lease B",
+  );
+  // Releasing the final lease B reschedules TTL and triggers request_idle_close.
+  releaseLeaseB();
+  await wait(100);
+  assertEquals(
+    invokedCommands.filter((cmd) => cmd === "request_idle_close").length,
+    1,
+    "releasing final idle-close lease while hidden must reschedule and fire request_idle_close",
+  );
+
+  // Acquiring a lease AFTER hide cancels an in-flight TTL timer; releasing while visible does not close.
+  invokedCommands.length = 0;
+  await widget.hide();
+  await wait(15);
+  const releaseLate = widget.inhibitIdleClose();
+  await wait(90);
+  assertEquals(
+    invokedCommands.filter((cmd) => cmd === "request_idle_close"),
+    [],
+    "late idle-close lease must cancel an already scheduled TTL timer",
+  );
+  await widget.show();
+  releaseLate();
+  await wait(90);
+  assertEquals(
+    invokedCommands.filter((cmd) => cmd === "request_idle_close"),
+    [],
+    "releasing lease while widget is visible must not trigger idle close",
+  );
+
+  // 6. `acquireIdleCloseLease()` arbitrates atomically with backend:
+  //    - When backend rejects (already DestroySubmitted), returns `null` without leaking local lease.
+  //    - When backend grants (cancelling unsubmitted Scheduled close), returns release fn and syncs true -> false.
+  invokedCommands.length = 0;
+  inhibitArgs.length = 0;
+  nextInhibitResults = [false];
+  const rejectedLease = await widget.acquireIdleCloseLease();
+  assertEquals(rejectedLease, null, "must return null when backend already committed destroy");
+  assertEquals(
+    inhibitArgs.map((a) => a?.inhibited),
+    [true, false],
+    "rejected lease must clean up immediately without leaking an active inhibitor",
+  );
+
+  inhibitArgs.length = 0;
+  idleCloseArgs.length = 0;
+  nextInhibitResults = [true, true];
+  nextIdleCloseResults = [true];
+  await widget.hide();
+  const confirmedLease = await widget.acquireIdleCloseLease();
+  assert(typeof confirmedLease === "function", "granted lease must return release callback");
+  await wait(90);
+  assertEquals(
+    idleCloseArgs,
+    [],
+    "confirmed lease must keep idle close blocked until released",
+  );
+  confirmedLease();
+  await wait(100);
+  assertEquals(
+    idleCloseArgs.length,
+    1,
+    "releasing confirmed lease while hidden must sync uninhibit and fire request_idle_close",
+  );
+  assertEquals(
+    inhibitArgs.map((a) => a?.inhibited),
+    [true, false],
+  );
+});
+
+test("idle-close recovers from pre-Ready lease cycles and lost release confirmations", async () => {
+  statefulArbiterMode = true;
+  backendReadyDocId = null;
+  backendInhibited = false;
+  backendInhibitSeq = 0;
+  failNextInhibitFalse = false;
+  failFirstTriggerListen = false;
+  invokedCommands.length = 0;
+  idleCloseArgs.length = 0;
+  inhibitArgs.length = 0;
+
+  try {
+    globalThis.__SLU_WIDGET_INSTANCE = undefined;
+    globalThis.__SLU_WIDGET = {
+      id: "@seelen/bluetooth-popup",
+      preset: WidgetPreset.Popup,
+      lazy: true,
+    } as WidgetDefinition;
+
+    const widget = Widget.self;
+    await widget.init({
+      useThemes: false,
+      disableCssAnimations: true,
+      hideOnFocusLoss: false,
+      closeOnHide: true,
+      closeOnHideDelayMs: 50,
+      arbitratedIdleClose: true,
+    });
+
+    // 1. Pre-Ready acquire + release: backend has NOT registered the document yet, so both IPCs
+    //    return false and backend starts at inhibit_seq = 0 when MarkWidgetReadyWithDocument runs.
+    const releasePreReady = widget.inhibitIdleClose();
+    releasePreReady();
+    await wait(15);
+
+    await widget.ready();
+    await wait(90);
+    assertEquals(
+      idleCloseArgs.length,
+      1,
+      "pre-Ready acquire/release must reconcile seq after Ready instead of permanently failing",
+    );
+    assertEquals(idleCloseArgs[0]?.inhibitSeq, backendInhibitSeq);
+    assertEquals(backendInhibited, false);
+
+    // 2. Lost release confirmation: acquire succeeds (backend inhibited=true), release IPC rejects
+    //    (backend remains inhibited=true at stale seq). On TTL, SDK must re-sync uninhibited state
+    //    with backend before sending RequestIdleClose so the popup is NOT stuck open forever.
+    idleCloseArgs.length = 0;
+    inhibitArgs.length = 0;
+    const lease = await widget.acquireIdleCloseLease();
+    assert(typeof lease === "function", "expected backend-confirmed lease");
+    assertEquals(backendInhibited, true);
+
+    failNextInhibitFalse = true;
+    lease();
+    await wait(15);
+    assertEquals(backendInhibited, true, "simulated lost release must leave backend inhibited");
+
+    await wait(100);
+    assertEquals(backendInhibited, false, "TTL path must re-sync uninhibited state with backend");
+    assertEquals(
+      idleCloseArgs.length,
+      1,
+      "after re-syncing lost release confirmation, RequestIdleClose must be approved cleanly",
+    );
+    assertEquals(idleCloseArgs[0]?.inhibitSeq, backendInhibitSeq);
+  } finally {
+    statefulArbiterMode = false;
+    failNextInhibitFalse = false;
   }
 });
 
