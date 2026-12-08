@@ -27,6 +27,7 @@ export class PreviewSnapshots {
     const session = this.session;
     this.session = null;
     session?.unsubscribe?.();
+    this.snapshots = {};
   }
 
   private async load(session: PreviewSession, targets?: ReadonlySet<string>): Promise<void> {

@@ -764,6 +764,10 @@ impl WidgetManager {
             .is_some_and(|pod| matches!(pod.source, PodSource::Runtime));
         drop(retired);
 
+        if is_runtime_ephemeral {
+            crate::server::events::remove_token(&label.raw);
+        }
+
         WIDGET_RECOVERY.lock().on_pod_destroyed(
             label,
             destroyed_generation,
@@ -832,14 +836,21 @@ impl WidgetManager {
         });
         if !removed_pods.is_empty() {
             let now = Instant::now();
-            let mut recovery = WIDGET_RECOVERY.lock();
+            {
+                let mut recovery = WIDGET_RECOVERY.lock();
+                for pod in &removed_pods {
+                    recovery.on_pod_destroyed(
+                        &pod.label,
+                        pod.generation,
+                        matches!(pod.source, PodSource::Runtime),
+                        now,
+                    );
+                }
+            }
             for pod in &removed_pods {
-                recovery.on_pod_destroyed(
-                    &pod.label,
-                    pod.generation,
-                    matches!(pod.source, PodSource::Runtime),
-                    now,
-                );
+                if matches!(pod.source, PodSource::Runtime) {
+                    crate::server::events::remove_token(&pod.label.raw);
+                }
             }
         }
         // Drop pods outside locks; any pending idle-close waiters will ONLY settle `true`

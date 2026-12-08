@@ -56,10 +56,24 @@ impl WidgetWebview {
         let state = FULL_STATE.load();
         let title = widget.metadata.display_name.get(state.locale());
 
+        let env_override = std::env::var("SEELEN_WEBVIEW_PROCESS_PER_SITE").ok();
+        let (unstable_optimizations, unstable_source) = resolve_unstable_optimizations(
+            state.settings.unstable_optimizations,
+            env_override.as_deref(),
+        );
         let args = WebviewArgs::create(
             state.settings.hardware_acceleration || widget.force_hardware_acceleration,
-            state.settings.unstable_optimizations,
+            unstable_optimizations,
         );
+        static LOG_WEBVIEW_MODE: std::sync::Once = std::sync::Once::new();
+        LOG_WEBVIEW_MODE.call_once(|| {
+            log::info!(
+                "WebView2 process-per-site mode: unstable_optimizations={} (source={}), data_dir={}",
+                unstable_optimizations,
+                unstable_source,
+                args.data_directory().display()
+            );
+        });
 
         let url = match widget.loader {
             WidgetLoader::Legacy => {
@@ -470,5 +484,57 @@ impl WebviewArgs {
 impl std::fmt::Display for WebviewArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.args.join(" "))
+    }
+}
+
+fn resolve_unstable_optimizations(
+    setting: bool,
+    env_override: Option<&str>,
+) -> (bool, &'static str) {
+    match env_override.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => {
+            (true, "env:SEELEN_WEBVIEW_PROCESS_PER_SITE")
+        }
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => {
+            (false, "env:SEELEN_WEBVIEW_PROCESS_PER_SITE")
+        }
+        _ => (setting, "settings"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_unstable_optimizations_respects_env_override_and_falls_back() {
+        assert_eq!(
+            resolve_unstable_optimizations(false, Some("1")),
+            (true, "env:SEELEN_WEBVIEW_PROCESS_PER_SITE")
+        );
+        assert_eq!(
+            resolve_unstable_optimizations(false, Some(" true ")),
+            (true, "env:SEELEN_WEBVIEW_PROCESS_PER_SITE")
+        );
+        assert_eq!(
+            resolve_unstable_optimizations(true, Some("0")),
+            (false, "env:SEELEN_WEBVIEW_PROCESS_PER_SITE")
+        );
+        assert_eq!(
+            resolve_unstable_optimizations(true, Some("FALSE")),
+            (false, "env:SEELEN_WEBVIEW_PROCESS_PER_SITE")
+        );
+        assert_eq!(
+            resolve_unstable_optimizations(true, None),
+            (true, "settings")
+        );
+        assert_eq!(
+            resolve_unstable_optimizations(false, Some("")),
+            (false, "settings")
+        );
+        assert_eq!(
+            resolve_unstable_optimizations(true, Some("invalid")),
+            (true, "settings")
+        );
     }
 }

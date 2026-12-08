@@ -2,7 +2,7 @@
 mod windows;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -11,13 +11,12 @@ use seelen_core::system_state::{
     LiveWindowPreviewState, UserAppWindowColors, UserAppWindowPreview, WindowHandle,
     WindowIdentity, WindowPreviewTarget,
 };
-use slu_utils::{Debounce, debounce};
 
 use crate::{
     error::{Result, ResultLogExt},
     event_manager,
     system_modules::apps::{UserAppWinEvent, UserAppsManager},
-    utils::lock_free::{SyncHashMap, TracedMutex},
+    utils::lock_free::SyncHashMap,
 };
 
 use super::domain::{
@@ -40,9 +39,8 @@ static MANAGER: OnceLock<AppPreviewsManager> = OnceLock::new();
 pub struct AppPreviewsManager {
     platform: Platform,
     previews: SyncHashMap<WindowHandle, PreviewEntry>,
-    /// One-by-one capture queue, processed by a dedicated thread.
-    capture_tx: crossbeam_channel::Sender<WindowHandle>,
-    pending: TracedMutex<HashSet<WindowHandle>>,
+    /// Coalesced deadline-driven capture queue, processed by a single dedicated thread.
+    capture_tx: crossbeam_channel::Sender<CaptureCommand>,
 }
 
 event_manager!(AppPreviewsManager, PreviewsEvent);
@@ -62,16 +60,35 @@ impl AppPreviewsManager {
     }
 
     fn create() -> Self {
-        let (capture_tx, capture_rx) = crossbeam_channel::unbounded::<WindowHandle>();
+        let (capture_tx, capture_rx) = crossbeam_channel::unbounded::<CaptureCommand>();
         std::thread::Builder::new()
             .name("win-capture-queue".into())
             .spawn(move || {
-                for hwnd in capture_rx {
-                    let manager = Self::instance();
-                    if crate::platform::session::is_interactive() {
-                        manager.capture(hwnd).log_error();
+                let mut schedule = CaptureSchedule::default();
+                loop {
+                    while let Ok(cmd) = capture_rx.try_recv() {
+                        schedule.apply(cmd, Instant::now());
                     }
-                    manager.pending.lock().remove(&hwnd);
+
+                    if let Some(hwnd) = schedule.pop_next_due(Instant::now()) {
+                        let manager = Self::instance();
+                        if crate::platform::session::is_interactive() {
+                            manager.capture(hwnd).log_error();
+                        }
+                        continue;
+                    }
+
+                    match schedule.next_deadline() {
+                        Some(deadline) => match capture_rx.recv_deadline(deadline) {
+                            Ok(cmd) => schedule.apply(cmd, Instant::now()),
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        },
+                        None => match capture_rx.recv() {
+                            Ok(cmd) => schedule.apply(cmd, Instant::now()),
+                            Err(crossbeam_channel::RecvError) => break,
+                        },
+                    }
                 }
             })
             .log_error();
@@ -80,7 +97,6 @@ impl AppPreviewsManager {
             platform: Platform::create(),
             previews: SyncHashMap::new(),
             capture_tx,
-            pending: TracedMutex::new(HashSet::new()),
         }
     }
 
@@ -104,7 +120,9 @@ impl AppPreviewsManager {
                 }
                 UserAppWinEvent::Updated(_) | UserAppWinEvent::BatchUpdated => {}
                 UserAppWinEvent::Removed(hwnd) => {
-                    for event in remove_preview_entry(&manager.previews, hwnd) {
+                    for event in
+                        remove_preview_entry(&manager.previews, hwnd, Some(&manager.capture_tx))
+                    {
                         Self::send(event);
                     }
                 }
@@ -114,12 +132,11 @@ impl AppPreviewsManager {
         self.platform.init(|event| {
             let manager = Self::instance();
             match event {
-                PreviewsSysEvent::WindowChanged { hwnd } => manager.request_capture(hwnd),
+                PreviewsSysEvent::WindowChanged { hwnd } => {
+                    manager.schedule_debounce(hwnd, CAPTURE_DEBOUNCE);
+                }
                 PreviewsSysEvent::WindowRestored { hwnd } => {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(RESTORED_CAPTURE_DELAY);
-                        Self::instance().request_capture(hwnd);
-                    });
+                    manager.schedule_debounce(hwnd, RESTORED_CAPTURE_DELAY + CAPTURE_DEBOUNCE);
                 }
             }
         })
@@ -127,52 +144,46 @@ impl AppPreviewsManager {
 
     fn register_window(&self, identity: WindowIdentity) {
         let hwnd = identity.handle;
-        let capture = debounce(
-            move |_| {
-                Self::instance().queue_capture(hwnd);
-            },
-            CAPTURE_DEBOUNCE,
-        );
-        self.previews.upsert(
-            hwnd,
-            PreviewEntry {
-                hwnd: identity,
-                preview: None,
-                colors: None,
-                capture,
-                requested: None,
-            },
-        );
-        self.request_capture(hwnd);
+        self.previews.with_lock(|map| {
+            map.insert(
+                hwnd,
+                PreviewEntry {
+                    hwnd: identity,
+                    preview: None,
+                    colors: None,
+                    requested: None,
+                },
+            );
+            let _ = self.capture_tx.send(CaptureCommand::Cancel(hwnd));
+            let _ = self.capture_tx.send(CaptureCommand::Debounce {
+                hwnd,
+                delay: CAPTURE_DEBOUNCE,
+            });
+        });
     }
 
-    /// Only the registered (interactable) windows are captured.
-    fn request_capture(&self, hwnd: WindowHandle) {
-        self.previews.get(&hwnd, |entry| entry.capture.call(()));
-    }
-
-    fn queue_capture(&self, hwnd: WindowHandle) {
-        let inserted = self.pending.lock().insert(hwnd);
-        if inserted && self.capture_tx.send(hwnd).is_err() {
-            self.pending.lock().remove(&hwnd);
-        }
+    /// Only registered (interactable) windows are scheduled for capture.
+    /// Checking membership and enqueuing share the `previews` lock so a command for a removed
+    /// window can never be enqueued after `Cancel`.
+    fn schedule_debounce(&self, hwnd: WindowHandle, delay: Duration) {
+        self.previews.get(&hwnd, |_| {
+            let _ = self
+                .capture_tx
+                .send(CaptureCommand::Debounce { hwnd, delay });
+        });
     }
 
     /// Refresh only visible snapshot fallbacks, at most once per [`FALLBACK_REFRESH`].
     pub fn refresh_fallback(&self, hwnd: WindowHandle) {
-        let mut requested = false;
         self.previews.get(&hwnd, |entry| {
             if entry
                 .requested
                 .is_none_or(|time| time.elapsed() >= FALLBACK_REFRESH)
             {
                 entry.requested = Some(Instant::now());
-                requested = true;
+                let _ = self.capture_tx.send(CaptureCommand::Immediate(hwnd));
             }
         });
-        if requested {
-            self.queue_capture(hwnd);
-        }
     }
 
     fn capture(&self, hwnd: WindowHandle) -> Result<()> {
@@ -250,8 +261,64 @@ struct PreviewEntry {
     hwnd: WindowIdentity,
     preview: Option<UserAppWindowPreview>,
     colors: Option<UserAppWindowColors>,
-    capture: Debounce<()>,
     requested: Option<Instant>,
+}
+
+enum CaptureCommand {
+    Debounce { hwnd: WindowHandle, delay: Duration },
+    Immediate(WindowHandle),
+    Cancel(WindowHandle),
+}
+
+#[derive(Default)]
+struct CaptureSchedule {
+    deadlines: HashMap<WindowHandle, Instant>,
+}
+
+impl CaptureSchedule {
+    fn apply(&mut self, cmd: CaptureCommand, now: Instant) {
+        match cmd {
+            CaptureCommand::Debounce { hwnd, delay } => {
+                let target = now + delay;
+                self.deadlines
+                    .entry(hwnd)
+                    .and_modify(|existing| {
+                        if target > *existing {
+                            *existing = target;
+                        }
+                    })
+                    .or_insert(target);
+            }
+            CaptureCommand::Immediate(hwnd) => {
+                self.deadlines
+                    .entry(hwnd)
+                    .and_modify(|existing| {
+                        if now < *existing {
+                            *existing = now;
+                        }
+                    })
+                    .or_insert(now);
+            }
+            CaptureCommand::Cancel(hwnd) => {
+                self.deadlines.remove(&hwnd);
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines.values().min().copied()
+    }
+
+    fn pop_next_due(&mut self, now: Instant) -> Option<WindowHandle> {
+        let next = self
+            .deadlines
+            .iter()
+            .filter(|&(_, &deadline)| deadline <= now)
+            .min_by_key(|&(&hwnd, &deadline)| (deadline, hwnd))
+            .map(|(&hwnd, _)| hwnd)?;
+        self.deadlines.remove(&next);
+        Some(next)
+    }
 }
 
 /// Identities of the tracked app windows by handle, taken while they were alive: a preview can
@@ -331,8 +398,15 @@ fn apply_captured_image(
 fn remove_preview_entry(
     previews: &SyncHashMap<WindowHandle, PreviewEntry>,
     hwnd: WindowHandle,
+    capture_tx: Option<&crossbeam_channel::Sender<CaptureCommand>>,
 ) -> Vec<PreviewsEvent> {
-    let Some(entry) = previews.remove(&hwnd) else {
+    let Some(entry) = previews.with_lock(|map| {
+        let entry = map.remove(&hwnd);
+        if let Some(tx) = capture_tx {
+            let _ = tx.send(CaptureCommand::Cancel(hwnd));
+        }
+        entry
+    }) else {
         return Vec::new();
     };
     let mut events = vec![PreviewsEvent::Cleaned { hwnd: entry.hwnd }];
@@ -354,7 +428,6 @@ mod tests {
                 hwnd: identity,
                 preview: None,
                 colors: None,
-                capture: debounce(|_| {}, CAPTURE_DEBOUNCE),
                 requested: None,
             },
         );
@@ -416,7 +489,7 @@ mod tests {
         assert!(ignored.is_empty());
 
         // Cleaning a window that had colors emits both Cleaned and ColorsUpdated.
-        let cleaned_with_colors = remove_preview_entry(&previews, id1.handle);
+        let cleaned_with_colors = remove_preview_entry(&previews, id1.handle, None);
         assert_eq!(cleaned_with_colors.len(), 2);
         assert!(matches!(cleaned_with_colors[0], PreviewsEvent::Cleaned { hwnd } if hwnd == id1));
         assert!(
@@ -430,10 +503,108 @@ mod tests {
             process_created_at: 20,
         };
         insert_entry(&previews, id2);
-        let cleaned_without_colors = remove_preview_entry(&previews, id2.handle);
+        let cleaned_without_colors = remove_preview_entry(&previews, id2.handle, None);
         assert_eq!(cleaned_without_colors.len(), 1);
         assert!(
             matches!(cleaned_without_colors[0], PreviewsEvent::Cleaned { hwnd } if hwnd == id2)
+        );
+    }
+
+    #[test]
+    fn capture_schedule_preserves_restore_floor_allows_immediate_and_cancels() {
+        let mut schedule = CaptureSchedule::default();
+        let t0 = Instant::now();
+        let hwnd_a: WindowHandle = 0x1001;
+        let hwnd_b: WindowHandle = 0x1002;
+        let hwnd_c: WindowHandle = 0x1003;
+
+        // Restore schedules 500ms floor; a 200ms WindowChanged 50ms later must not shorten it.
+        schedule.apply(
+            CaptureCommand::Debounce {
+                hwnd: hwnd_a,
+                delay: RESTORED_CAPTURE_DELAY + CAPTURE_DEBOUNCE,
+            },
+            t0,
+        );
+        schedule.apply(
+            CaptureCommand::Debounce {
+                hwnd: hwnd_a,
+                delay: CAPTURE_DEBOUNCE,
+            },
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(
+            schedule.next_deadline(),
+            Some(t0 + RESTORED_CAPTURE_DELAY + CAPTURE_DEBOUNCE)
+        );
+        assert_eq!(schedule.pop_next_due(t0 + Duration::from_millis(499)), None);
+
+        // Trailing debounce past the existing deadline extends it.
+        schedule.apply(
+            CaptureCommand::Debounce {
+                hwnd: hwnd_a,
+                delay: CAPTURE_DEBOUNCE,
+            },
+            t0 + Duration::from_millis(400),
+        );
+        assert_eq!(
+            schedule.next_deadline(),
+            Some(t0 + Duration::from_millis(600))
+        );
+
+        // Immediate pulls an existing deadline forward to `now`.
+        schedule.apply(
+            CaptureCommand::Debounce {
+                hwnd: hwnd_b,
+                delay: CAPTURE_DEBOUNCE,
+            },
+            t0 + Duration::from_millis(400),
+        );
+        schedule.apply(
+            CaptureCommand::Immediate(hwnd_b),
+            t0 + Duration::from_millis(410),
+        );
+        assert_eq!(
+            schedule.pop_next_due(t0 + Duration::from_millis(410)),
+            Some(hwnd_b)
+        );
+        // Popping removes the due item immediately.
+        assert_eq!(schedule.pop_next_due(t0 + Duration::from_millis(410)), None);
+
+        // Cancel removes pending debounce cleanly.
+        schedule.apply(
+            CaptureCommand::Cancel(hwnd_a),
+            t0 + Duration::from_millis(420),
+        );
+        assert_eq!(schedule.next_deadline(), None);
+        assert_eq!(schedule.pop_next_due(t0 + Duration::from_secs(5)), None);
+
+        // When two windows are due simultaneously, they pop in ascending deadline order.
+        schedule.apply(
+            CaptureCommand::Debounce {
+                hwnd: hwnd_c,
+                delay: Duration::from_millis(100),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        schedule.apply(
+            CaptureCommand::Debounce {
+                hwnd: hwnd_b,
+                delay: Duration::from_millis(200),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            schedule.pop_next_due(t0 + Duration::from_millis(1300)),
+            Some(hwnd_c)
+        );
+        assert_eq!(
+            schedule.pop_next_due(t0 + Duration::from_millis(1300)),
+            Some(hwnd_b)
+        );
+        assert_eq!(
+            schedule.pop_next_due(t0 + Duration::from_millis(1300)),
+            None
         );
     }
 }

@@ -6,7 +6,8 @@ use uuid::Uuid;
 static TOKENS: LazyLock<RwLock<WebviewTokens>> = LazyLock::new(Default::default);
 
 /// Per webview tokens used to authenticate the events websocket.
-/// Tokens are never removed: a webview reopened with the same label reuses its token.
+/// Static/reopenable webviews reuse their token by label; ephemeral runtime webviews revoke theirs
+/// when destroyed so dead UUID entries do not accumulate.
 #[derive(Default)]
 struct WebviewTokens {
     by_label: HashMap<String, Uuid>,
@@ -35,6 +36,16 @@ pub fn resolve(token: &Uuid) -> Option<String> {
     TOKENS.read().by_token.get(token).cloned()
 }
 
+/// Removes the token associated with the given raw label, returning `true` if one existed.
+pub fn remove(label: &str) -> bool {
+    let mut tokens = TOKENS.write();
+    let Some(token) = tokens.by_label.remove(label) else {
+        return false;
+    };
+    tokens.by_token.remove(&token);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,5 +57,21 @@ mod tests {
         assert_ne!(first, get_or_create("tokens-test-b"));
         assert_eq!(resolve(&first).as_deref(), Some("tokens-test-a"));
         assert_eq!(resolve(&Uuid::new_v4()), None);
+    }
+
+    #[test]
+    fn remove_revokes_both_maps_and_allows_fresh_token() {
+        let label = "tokens-test-ephemeral-uuid";
+        let old = get_or_create(label);
+        assert_eq!(resolve(&old).as_deref(), Some(label));
+
+        assert!(remove(label));
+        assert!(!remove(label));
+        assert_eq!(resolve(&old), None);
+
+        let fresh = get_or_create(label);
+        assert_ne!(fresh, old);
+        assert_eq!(resolve(&fresh).as_deref(), Some(label));
+        assert!(remove(label));
     }
 }

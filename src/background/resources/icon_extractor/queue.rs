@@ -110,7 +110,7 @@ impl IconExtractor {
         if cached.exists() {
             let buff = std::fs::read(cached)?;
             let failures = serde_yaml::from_slice::<Vec<IconExtractorRequest>>(&buff)?;
-            self.failures = failures.into();
+            self.failures = normalize_failures(failures).into();
         }
         Ok(())
     }
@@ -133,16 +133,12 @@ impl IconExtractor {
             return true;
         }
         // For generic file paths, also check if the whole extension has been marked as failed.
-        if let IconExtractorRequest::Path(path) = request {
-            let real = real_path_for_ext(path);
-            if let Some(ext) = real.extension() {
-                let ext_lower = ext.to_string_lossy().to_lowercase();
-                if !PER_FILE_EXTENSIONS.contains(&ext_lower.as_str()) {
-                    return self
-                        .failures
-                        .contains(&IconExtractorRequest::Extension(ext_lower));
-                }
-            }
+        if let IconExtractorRequest::Path(path) = request
+            && let Some(ext_lower) = collapsible_extension(path)
+        {
+            return self
+                .failures
+                .contains(&IconExtractorRequest::Extension(ext_lower));
         }
         false
     }
@@ -151,30 +147,25 @@ impl IconExtractor {
     /// as a glob pattern (`Extension`), collapsing any previously stored individual paths
     /// with that extension to keep the failure list compact.
     fn record_failure(&self, request: IconExtractorRequest) {
-        if let IconExtractorRequest::Path(ref path) = request {
-            let real = real_path_for_ext(path);
-            if let Some(ext) = real.extension() {
-                let ext_lower = ext.to_string_lossy().to_lowercase();
-                if !PER_FILE_EXTENSIONS.contains(&ext_lower.as_str()) {
-                    // Remove any individual path entries already stored for this extension.
-                    self.failures.retain(|f| match f {
-                        IconExtractorRequest::Path(p) => {
-                            p.extension()
-                                .map(|e| e.to_string_lossy().to_lowercase())
-                                .as_deref()
-                                != Some(&ext_lower)
-                        }
-                        _ => true,
-                    });
-                    let ext_entry = IconExtractorRequest::Extension(ext_lower);
-                    if !self.failures.contains(&ext_entry) {
-                        self.failures.push(ext_entry);
-                    }
-                    return;
+        if let IconExtractorRequest::Path(ref path) = request
+            && let Some(ext_lower) = collapsible_extension(path)
+        {
+            // Remove any individual path entries already stored for this extension.
+            self.failures.retain(|f| match f {
+                IconExtractorRequest::Path(p) => {
+                    collapsible_extension(p).as_deref() != Some(ext_lower.as_str())
                 }
+                _ => true,
+            });
+            let ext_entry = IconExtractorRequest::Extension(ext_lower);
+            if !self.failures.contains(&ext_entry) {
+                self.failures.push(ext_entry);
             }
+            return;
         }
-        self.failures.push(request);
+        if !self.failures.contains(&request) {
+            self.failures.push(request);
+        }
     }
 
     pub fn clear_failures(&self) {
@@ -226,5 +217,79 @@ impl IconExtractor {
             }
         }
         Ok(())
+    }
+}
+
+fn collapsible_extension(path: &Path) -> Option<String> {
+    let real = real_path_for_ext(path);
+    let ext_lower = real.extension()?.to_string_lossy().to_lowercase();
+    if PER_FILE_EXTENSIONS.contains(&ext_lower.as_str()) {
+        None
+    } else {
+        Some(ext_lower)
+    }
+}
+
+/// Deduplicates persisted failure entries in first-seen order and drops non-executable
+/// per-file path entries only when already covered by an existing `Extension` marker.
+fn normalize_failures(entries: Vec<IconExtractorRequest>) -> Vec<IconExtractorRequest> {
+    let covered_extensions: std::collections::HashSet<String> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            IconExtractorRequest::Extension(ext) => Some(ext.to_lowercase()),
+            _ => None,
+        })
+        .collect();
+
+    let mut normalized: Vec<IconExtractorRequest> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let canonical = match entry {
+            IconExtractorRequest::Extension(ext) => {
+                IconExtractorRequest::Extension(ext.to_lowercase())
+            }
+            IconExtractorRequest::Path(ref path)
+                if collapsible_extension(path)
+                    .is_some_and(|ext| covered_extensions.contains(&ext)) =>
+            {
+                continue;
+            }
+            other => other,
+        };
+        if !normalized.contains(&canonical) {
+            normalized.push(canonical);
+        }
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_failures_deduplicates_and_drops_only_covered_paths() {
+        let input = vec![
+            IconExtractorRequest::AppUMID("app.a".into()),
+            IconExtractorRequest::Path(PathBuf::from("C:/foo/bar.js,0")),
+            IconExtractorRequest::AppUMID("app.a".into()),
+            IconExtractorRequest::Path(PathBuf::from("C:/foo/baz.JS")),
+            IconExtractorRequest::Extension("js".into()),
+            IconExtractorRequest::Extension("JS".into()),
+            // Without an existing Extension("py"), a legacy per-file Path must NOT be widened.
+            IconExtractorRequest::Path(PathBuf::from("C:/foo/only.py")),
+            IconExtractorRequest::Path(PathBuf::from("C:/foo/only.py")),
+            IconExtractorRequest::Path(PathBuf::from("C:/bin/tool.exe,0")),
+            IconExtractorRequest::Path(PathBuf::from("C:/bin/tool.exe,0")),
+        ];
+
+        assert_eq!(
+            normalize_failures(input),
+            vec![
+                IconExtractorRequest::AppUMID("app.a".into()),
+                IconExtractorRequest::Extension("js".into()),
+                IconExtractorRequest::Path(PathBuf::from("C:/foo/only.py")),
+                IconExtractorRequest::Path(PathBuf::from("C:/bin/tool.exe,0")),
+            ]
+        );
     }
 }

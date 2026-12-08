@@ -12,6 +12,7 @@ use super::http::LOCAL_API_PORT;
 
 pub use connection::events_ws;
 pub use hub::EVENTS_HUB;
+pub use tokens::remove as remove_token;
 
 impl crate::tauri_handlers::Handlers {
     pub fn get_self_token(webview: tauri::WebviewWindow) -> SelfEventsToken {
