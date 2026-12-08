@@ -1,10 +1,11 @@
 use std::{
+    path::{Path, PathBuf},
     sync::{
         LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::sleep,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use seelen_core::{
@@ -12,10 +13,14 @@ use seelen_core::{
     state::{WidgetLoader, WidgetStatus},
     system_state::{PowerMode, WindowHandle},
 };
+use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use uuid::Uuid;
 
 use crate::{
+    app::get_app_handle,
     error::{Result, ResultLogExt},
+    platform::window::Window,
     resources::RESOURCES,
     state::FULL_STATE,
     system_modules::{
@@ -29,8 +34,14 @@ use crate::{
             DestroyHandoffOutcome, RegisterPodOutcome, WIDGET_LIFECYCLE, allocate_pod_generation,
         },
         loader::{
-            PodDebugSnapshot, ReloadTarget, WidgetDeployment, WidgetPod, build_webview_for_claim,
+            PodDebugSnapshot, PodSource, ReloadTarget, WidgetDeployment, WidgetPod,
+            build_webview_for_claim,
         },
+        recovery::{
+            FaultSource, ProcessFailedInfo, ProcessFailedKind, RECOVERY_MAX_FAULTS_IN_WINDOW,
+            RecoveryDecision, SessionResumeDecision, WIDGET_RECOVERY, widget_recovery_priority,
+        },
+        webview,
     },
 };
 
@@ -47,6 +58,7 @@ const BUILT_IN_TASKBAR_POPUPS: &[(&str, &str)] = &[
     ("@seelen/fancy-toolbar", "@seelen/system-tray"),
 ];
 const PREWARM_STAGGER: Duration = Duration::from_millis(500);
+const ENV_RECOVERY_STAGGER: Duration = Duration::from_millis(200);
 
 pub struct WidgetManager {
     /// group of widgets instances by widget resource id
@@ -108,6 +120,61 @@ impl WidgetManager {
                 deploy.webview_handle_for_generation(label, generation)
             })
             .flatten()
+    }
+
+    pub fn pod_browser_pid_for_generation(
+        &self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+    ) -> Option<u32> {
+        self.deployments
+            .get(&label.widget_id, |deploy| {
+                deploy
+                    .pods
+                    .get(label, |pod| {
+                        (pod.generation == generation)
+                            .then(|| pod.browser_process_id())
+                            .flatten()
+                    })
+                    .flatten()
+            })
+            .flatten()
+    }
+
+    pub fn pod_data_dir_for_generation(
+        &self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+    ) -> Option<PathBuf> {
+        self.deployments
+            .get(&label.widget_id, |deploy| {
+                deploy
+                    .pods
+                    .get(label, |pod| {
+                        (pod.generation == generation)
+                            .then(|| pod.data_dir())
+                            .flatten()
+                    })
+                    .flatten()
+            })
+            .flatten()
+    }
+
+    /// Returns `true` only when every widget window sharing the same WebView2 browser pool is
+    /// currently hidden so CDP `Memory.simulatePressureNotification(critical)` never impacts a
+    /// visible sibling widget. Visibility checks run strictly outside map locks.
+    pub fn can_simulate_memory_pressure_for_pool(
+        &self,
+        data_dir: &Path,
+        browser_pid: Option<u32>,
+    ) -> bool {
+        let mut hwnds = Vec::new();
+        self.deployments.for_each(|(_, deploy)| {
+            hwnds.extend(deploy.collect_pool_hwnds(data_dir, browser_pid));
+        });
+        hwnds
+            .into_iter()
+            .all(|hwnd| !Window::from(hwnd).is_visible())
     }
 
     /// Matches a caller native HWND (resolved outside locks) against the cached HWND of the
@@ -182,6 +249,18 @@ impl WidgetManager {
                 ) {
                     resume_labels.push(added.label.clone());
                 }
+            }
+        }
+        if !delta.removed.is_empty() {
+            let now = Instant::now();
+            let mut recovery = WIDGET_RECOVERY.lock();
+            for pod in &delta.removed {
+                recovery.on_pod_destroyed(
+                    &pod.label,
+                    pod.generation,
+                    matches!(pod.source, PodSource::Runtime),
+                    now,
+                );
             }
         }
         drop(delta.removed);
@@ -360,27 +439,279 @@ impl WidgetManager {
         }
     }
 
-    /// Reloads a single pod strictly outside deployment/pod/arbiter locks.
-    pub fn soft_restart_pod(&self, label: &WidgetWebviewLabel, expected_generation: Option<u64>) {
-        let target = self
-            .deployments
-            .get(&label.widget_id, |deploy| {
-                deploy.reload_target_for_label(label, expected_generation)
-            })
-            .flatten();
-        if let Some(target) = target {
-            execute_reload_target(target);
+    /// Reports a liveness ping timeout into the unified recovery arbiter.
+    pub fn report_liveness_timeout(
+        &self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+        data_dir: &Path,
+    ) {
+        let browser_pid = self.pod_browser_pid_for_generation(label, generation);
+        self.handle_fault_recovery(
+            label,
+            generation,
+            data_dir.to_path_buf(),
+            FaultSource::LivenessTimeout,
+            browser_pid,
+        );
+    }
+
+    /// Reports a native WebView2 `ProcessFailed` event into the unified recovery arbiter.
+    pub fn report_process_failed(
+        &self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+        data_dir: &Path,
+        info: ProcessFailedInfo,
+    ) {
+        log::warn!(
+            "WebView2 ProcessFailed for {label} (gen={generation}, kind={:?}, reason={:?}, exit_code={:?}, pid={:?})",
+            info.kind,
+            info.reason,
+            info.exit_code,
+            info.browser_process_id
+        );
+        self.handle_fault_recovery(
+            label,
+            generation,
+            data_dir.to_path_buf(),
+            FaultSource::ProcessFailed(info.kind),
+            info.browser_process_id,
+        );
+    }
+
+    fn handle_fault_recovery(
+        &self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+        data_dir: PathBuf,
+        source: FaultSource,
+        browser_pid: Option<u32>,
+    ) {
+        let suspend_epoch = self.current_suspend_epoch();
+        let game_mode = GAME_MODE_ACTIVE.load(Ordering::Acquire);
+        // shortcut: a pod still in `build_webview_for_claim` before `commit_created_webview` may
+        // miss this initial environment snapshot and fall back to its own liveness probe (5-30s);
+        // upgrade to pre-commit early-fault queuing only if real-world crashes hit that window.
+        let affected_pods = if matches!(
+            source,
+            FaultSource::ProcessFailed(ProcessFailedKind::BrowserProcessExited)
+        ) {
+            let mut pods = Vec::new();
+            self.deployments.for_each(|(_, deploy)| {
+                pods.extend(deploy.collect_pods_in_environment(&data_dir, browser_pid));
+            });
+            pods
+        } else {
+            Vec::new()
+        };
+
+        let decision = WIDGET_RECOVERY.lock().evaluate_fault(
+            label,
+            generation,
+            data_dir.clone(),
+            source,
+            browser_pid,
+            &affected_pods,
+            suspend_epoch,
+            game_mode,
+            Instant::now(),
+        );
+
+        match decision {
+            RecoveryDecision::ReloadPod {
+                attempt_id,
+                attempt,
+                delay,
+            } => {
+                log::warn!(
+                    "Scheduling pod reload for {label} (gen={generation}, source={source:?}, attempt={attempt}/{RECOVERY_MAX_FAULTS_IN_WINDOW}, delay={}s)",
+                    delay.as_secs()
+                );
+                let lbl = label.clone();
+                std::thread::spawn(move || {
+                    if !delay.is_zero() {
+                        sleep(delay);
+                    }
+                    let can_run = WIDGET_RECOVERY.lock().can_execute_pod_attempt(
+                        &lbl,
+                        generation,
+                        attempt_id,
+                        suspend_epoch,
+                        GAME_MODE_ACTIVE.load(Ordering::Acquire),
+                    );
+                    if !can_run {
+                        return;
+                    }
+                    let target = WIDGET_MANAGER
+                        .deployments
+                        .get(&lbl.widget_id, |deploy| {
+                            deploy.reload_target_for_label(&lbl, Some(generation))
+                        })
+                        .flatten();
+                    let reloaded = target.is_some_and(execute_reload_target);
+                    let pending_native = WIDGET_RECOVERY.lock().finish_pod_attempt(
+                        &lbl,
+                        generation,
+                        attempt_id,
+                        reloaded,
+                        Instant::now(),
+                    );
+                    if let Some(kind) = pending_native {
+                        WIDGET_MANAGER.handle_fault_recovery(
+                            &lbl,
+                            generation,
+                            data_dir,
+                            FaultSource::ProcessFailed(kind),
+                            None,
+                        );
+                    }
+                });
+            }
+            RecoveryDecision::RecreatePod {
+                attempt_id,
+                attempt,
+                delay,
+            } => {
+                log::warn!(
+                    "Escalating pod recovery to recreate for {label} (gen={generation}, source={source:?}, attempt={attempt}/{RECOVERY_MAX_FAULTS_IN_WINDOW}, delay={}s)",
+                    delay.as_secs()
+                );
+                let lbl = label.clone();
+                std::thread::spawn(move || {
+                    if !delay.is_zero() {
+                        sleep(delay);
+                    }
+                    let can_run = WIDGET_RECOVERY.lock().can_execute_pod_attempt(
+                        &lbl,
+                        generation,
+                        attempt_id,
+                        suspend_epoch,
+                        GAME_MODE_ACTIVE.load(Ordering::Acquire),
+                    );
+                    if !can_run {
+                        return;
+                    }
+                    let destroyed = destroy_pod_webview_for_generation(&lbl, generation);
+                    if !destroyed {
+                        let _ = WIDGET_RECOVERY.lock().finish_pod_attempt(
+                            &lbl,
+                            generation,
+                            attempt_id,
+                            false,
+                            Instant::now(),
+                        );
+                    }
+                });
+            }
+            RecoveryDecision::RecreateEnvironment {
+                attempt_id,
+                data_dir,
+                targets,
+                attempt,
+                delay,
+            } => {
+                log::error!(
+                    "Scheduling environment recovery for {} ({} pods, attempt={attempt}/{RECOVERY_MAX_FAULTS_IN_WINDOW}, delay={}s)",
+                    data_dir.display(),
+                    targets.len(),
+                    delay.as_secs()
+                );
+                std::thread::spawn(move || {
+                    if !delay.is_zero() {
+                        sleep(delay);
+                    }
+                    let can_run = WIDGET_RECOVERY.lock().can_execute_environment_attempt(
+                        &data_dir,
+                        attempt_id,
+                        suspend_epoch,
+                        GAME_MODE_ACTIVE.load(Ordering::Acquire),
+                    );
+                    if !can_run {
+                        return;
+                    }
+                    for (idx, (lbl, gen_id)) in targets.into_iter().enumerate() {
+                        if idx > 0 {
+                            sleep(ENV_RECOVERY_STAGGER);
+                        }
+                        if GAME_MODE_ACTIVE.load(Ordering::Acquire)
+                            || WIDGET_MANAGER.current_suspend_epoch() != suspend_epoch
+                        {
+                            break;
+                        }
+                        let _ = destroy_pod_webview_for_generation(&lbl, gen_id);
+                    }
+                    WIDGET_RECOVERY.lock().finish_environment_attempt(
+                        &data_dir,
+                        attempt_id,
+                        Instant::now(),
+                    );
+                });
+            }
+            RecoveryDecision::Exhausted {
+                attempts,
+                show_dialog,
+            } => {
+                log::error!(
+                    "Recovery budget exhausted for {label} (gen={generation}, source={source:?}, attempts={attempts}); entering cooldown"
+                );
+                if show_dialog {
+                    show_recovery_exhausted_dialog(label);
+                }
+            }
+            RecoveryDecision::Suppressed(reason) => {
+                log::trace!(
+                    "Suppressed recovery for {label} (gen={generation}, source={source:?}, reason={reason:?})"
+                );
+            }
         }
     }
 
-    /// Reloads all running pods (e.g. on Windows session unlock) strictly outside locks.
-    pub fn soft_restart_all_pods(&self) {
+    /// Reloads all active pods on Windows session resume in Shell-first order through the unified
+    /// recovery arbiter (does not consume fault budget; skips in-flight/cooldown pods).
+    pub fn recover_all_on_session_resume(&self) {
+        if GAME_MODE_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let suspend_epoch = self.current_suspend_epoch();
         let mut targets: Vec<ReloadTarget> = Vec::new();
         self.deployments.for_each(|(_, deploy)| {
             targets.extend(deploy.collect_reload_targets());
         });
+        targets.sort_by_key(|target| widget_recovery_priority(&target.label.widget_id));
+
         for target in targets {
-            execute_reload_target(target);
+            let game_mode = GAME_MODE_ACTIVE.load(Ordering::Acquire);
+            let decision = WIDGET_RECOVERY.lock().request_session_resume_reload(
+                &target.label,
+                target.generation,
+                &target.data_dir,
+                suspend_epoch,
+                game_mode,
+                Instant::now(),
+            );
+            if let SessionResumeDecision::Reload { attempt_id } = decision {
+                let lbl = target.label.clone();
+                let gen_id = target.generation;
+                let data_dir = target.data_dir.clone();
+                let reloaded = execute_reload_target(target);
+                let pending_native = WIDGET_RECOVERY.lock().finish_pod_attempt(
+                    &lbl,
+                    gen_id,
+                    attempt_id,
+                    reloaded,
+                    Instant::now(),
+                );
+                if let Some(kind) = pending_native {
+                    self.handle_fault_recovery(
+                        &lbl,
+                        gen_id,
+                        data_dir,
+                        FaultSource::ProcessFailed(kind),
+                        None,
+                    );
+                }
+            }
         }
     }
 
@@ -428,7 +759,17 @@ impl WidgetManager {
             })
             .unwrap_or((None, false));
         let destroyed_hwnd = retired.as_ref().and_then(WidgetPod::hwnd);
+        let is_runtime_ephemeral = retired
+            .as_ref()
+            .is_some_and(|pod| matches!(pod.source, PodSource::Runtime));
         drop(retired);
+
+        WIDGET_RECOVERY.lock().on_pod_destroyed(
+            label,
+            destroyed_generation,
+            is_runtime_ephemeral,
+            Instant::now(),
+        );
 
         let next_generation = replaced.then_some(candidate_gen).flatten();
 
@@ -441,10 +782,22 @@ impl WidgetManager {
             game_mode,
         );
 
+        let should_respawn_visible = WIDGET_RECOVERY
+            .lock()
+            .take_respawn_after_destroy(label, destroyed_generation);
+
         match outcome {
             DestroyHandoffOutcome::HandedOff {
                 should_start: true, ..
             } => {
+                if !GAME_MODE_ACTIVE.load(Ordering::Acquire) {
+                    self.start_webview_for_label(label);
+                }
+            }
+            DestroyHandoffOutcome::HandedOff {
+                should_start: false,
+                ..
+            } if should_respawn_visible => {
                 if !GAME_MODE_ACTIVE.load(Ordering::Acquire) {
                     self.start_webview_for_label(label);
                 }
@@ -471,11 +824,24 @@ impl WidgetManager {
         let new_epoch = SUSPEND_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
         GAME_MODE_ACTIVE.store(true, Ordering::Release);
         WIDGET_LIFECYCLE.lock().clear_all_for_suspend(new_epoch);
+        WIDGET_RECOVERY.lock().on_suspend(new_epoch);
 
         let mut removed_pods: Vec<WidgetPod> = Vec::new();
         self.deployments.for_each(|(_, deploy)| {
             removed_pods.extend(deploy.take_all_pods());
         });
+        if !removed_pods.is_empty() {
+            let now = Instant::now();
+            let mut recovery = WIDGET_RECOVERY.lock();
+            for pod in &removed_pods {
+                recovery.on_pod_destroyed(
+                    &pod.label,
+                    pod.generation,
+                    matches!(pod.source, PodSource::Runtime),
+                    now,
+                );
+            }
+        }
         // Drop pods outside locks; any pending idle-close waiters will ONLY settle `true`
         // when native `WindowEvent::Destroyed` confirms actual OS destruction.
         drop(removed_pods);
@@ -547,6 +913,18 @@ impl WidgetManager {
                     arbiter.cancel_generation(&pod.label, pod.generation, pod.hwnd());
                 }
             }
+            {
+                let now = Instant::now();
+                let mut recovery = WIDGET_RECOVERY.lock();
+                for pod in &removed_pods {
+                    recovery.on_pod_destroyed(
+                        &pod.label,
+                        pod.generation,
+                        matches!(pod.source, PodSource::Runtime),
+                        now,
+                    );
+                }
+            }
             drop(removed_pods);
             drop(removed_deployments);
         }
@@ -592,12 +970,12 @@ impl WidgetManager {
     }
 }
 
-fn execute_reload_target(target: ReloadTarget) {
+fn execute_reload_target(target: ReloadTarget) -> bool {
     let accepted = WIDGET_LIFECYCLE
         .lock()
         .mark_restarting(&target.label, target.generation);
     if !accepted {
-        return;
+        return false;
     }
     WIDGET_MANAGER.set_status_if_generation(
         &target.label,
@@ -605,6 +983,70 @@ fn execute_reload_target(target: ReloadTarget) {
         WidgetStatus::Restarting,
     );
     target.webview.reload().log_error();
+    true
+}
+
+/// Destroys the exact native webview owned by `(label, generation)`, letting the standard
+/// `WindowEvent::Destroyed -> handle_pod_destroyed` handoff replace and respawn it safely.
+/// Detaches and drops `ProcessFailedGuard` BEFORE `destroy()` so COM token unregistration runs
+/// while the WebView2 controller is still live. For visible static non-Popup windows (e.g. an open
+/// `@seelen/settings`), marks auto-respawn; transient `Popup` / `Runtime` widgets stay `Pending` /
+/// `Retired` until re-triggered with fresh anchor context.
+fn destroy_pod_webview_for_generation(label: &WidgetWebviewLabel, generation: u64) -> bool {
+    let Some(target) = WIDGET_MANAGER
+        .deployments
+        .get(&label.widget_id, |deploy| {
+            deploy.take_destroy_target_for_generation(label, generation)
+        })
+        .flatten()
+    else {
+        return false;
+    };
+    // Unregister COM ProcessFailed token strictly outside map locks and BEFORE `destroy()`.
+    drop(target.process_failed_guard);
+
+    let Some(current) = get_app_handle().get_webview_window(&label.raw) else {
+        return false;
+    };
+    if !webview::same_native_window(&target.webview, &current) {
+        return false;
+    }
+    let mark_respawn = target.respawn_if_visible && Window::from(target.cached_hwnd).is_visible();
+    if mark_respawn {
+        WIDGET_RECOVERY
+            .lock()
+            .mark_respawn_after_destroy(label, generation);
+    }
+    if let Err(err) = target.webview.destroy() {
+        log::warn!("Failed to destroy pod {label} (gen={generation}) during recovery: {err}");
+        if mark_respawn {
+            let _ = WIDGET_RECOVERY
+                .lock()
+                .take_respawn_after_destroy(label, generation);
+        }
+        return false;
+    }
+    true
+}
+
+fn show_recovery_exhausted_dialog(label: &WidgetWebviewLabel) {
+    let lang = rust_i18n::locale();
+    let widget_name = RESOURCES
+        .widgets
+        .read_sync(&label.widget_id, |_, w| {
+            w.metadata.display_name.get(&lang).to_string()
+        })
+        .unwrap_or_else(|| label.widget_id.to_string());
+    get_app_handle()
+        .dialog()
+        .message(t!(
+            "widget_liveness.failed_description",
+            widget_name = widget_name
+        ))
+        .title(t!("widget_liveness.failed_title"))
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::Ok)
+        .show(|_| {});
 }
 
 pub fn schedule_taskbar_popup_prewarm(host: &WidgetId) {

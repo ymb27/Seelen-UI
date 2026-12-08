@@ -1,11 +1,26 @@
-use std::sync::LazyLock;
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 use seelen_core::{
     Rect,
-    system_state::{AppBarEdge, ZOrder},
+    system_state::{AppBarEdge, WindowHandle, ZOrder},
 };
 use slu_utils::windows::AppBarData;
 use tauri::Manager;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_REASON,
+    ICoreWebView2ProcessFailedEventArgs2,
+};
 use windows::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{
@@ -14,6 +29,7 @@ use windows::Win32::{
     },
     UI::WindowsAndMessaging::{GW_HWNDNEXT, GetTopWindow, GetWindow, SWP_ASYNCWINDOWPOS},
 };
+use windows_core::Interface;
 
 use crate::{
     app::get_app_handle,
@@ -23,6 +39,7 @@ use crate::{
         window::Window,
     },
     utils::lock_free::TracedMutex,
+    widgets::recovery::{ProcessFailedInfo, ProcessFailedKind},
     windows_api::WindowsApi,
 };
 
@@ -31,6 +48,74 @@ const WINUI_WINDOW_CLASS: &str = "WinUIDesktopWin32WindowClass";
 /// Windows already registered as app bars (`ABM_NEW`), to avoid registering them twice.
 static REGISTERED_BARS: LazyLock<TracedMutex<Vec<isize>>> =
     LazyLock::new(|| TracedMutex::new(Vec::new()));
+
+/// RAII guard for a WebView2 `ICoreWebView2::add_ProcessFailed` subscription.
+/// Stores only the COM event registration token (never the handler) and unregisters on `Drop`
+/// before native window destruction, synchronizing async registration vs `Drop` via
+/// `ProcessFailedRegistration` so neither ordering leaks a token.
+pub struct ProcessFailedGuard {
+    webview: tauri::WebviewWindow,
+    registration: Arc<ProcessFailedRegistration>,
+}
+
+impl Drop for ProcessFailedGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.registration.begin_drop() {
+            let _ = self.webview.with_webview(move |platform_webview| {
+                if let Ok(core_webview) = unsafe { platform_webview.controller().CoreWebView2() } {
+                    let _ = unsafe { core_webview.remove_ProcessFailed(token) };
+                }
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessFailedRegState {
+    Pending,
+    Registered(i64),
+    Dropped,
+}
+
+struct ProcessFailedRegistration {
+    dropped: AtomicBool,
+    state: TracedMutex<ProcessFailedRegState>,
+}
+
+impl ProcessFailedRegistration {
+    fn new() -> Self {
+        Self {
+            dropped: AtomicBool::new(false),
+            state: TracedMutex::new(ProcessFailedRegState::Pending),
+        }
+    }
+
+    fn is_dropped(&self) -> bool {
+        self.dropped.load(Ordering::Acquire)
+    }
+
+    /// Commits a registered COM token; returns `true` if `Drop` won the race so the caller must
+    /// immediately call `remove_ProcessFailed(token)` on the UI thread.
+    fn commit_token(&self, token: i64) -> bool {
+        let mut state = self.state.lock();
+        match *state {
+            ProcessFailedRegState::Pending => {
+                *state = ProcessFailedRegState::Registered(token);
+                false
+            }
+            ProcessFailedRegState::Registered(_) | ProcessFailedRegState::Dropped => true,
+        }
+    }
+
+    fn begin_drop(&self) -> Option<i64> {
+        self.dropped.store(true, Ordering::Release);
+        let mut state = self.state.lock();
+        match std::mem::replace(&mut *state, ProcessFailedRegState::Dropped) {
+            ProcessFailedRegState::Registered(token) => Some(token),
+            ProcessFailedRegState::Pending | ProcessFailedRegState::Dropped => None,
+        }
+    }
+}
 
 /// Workaround for microsoft/microsoft-ui-xaml#9990 (Seelen UI #2020).
 ///
@@ -215,22 +300,26 @@ pub fn lock_rasterization_scale_to_one(webview: &tauri::WebviewWindow) -> Result
 }
 
 /// Forces the WebView2 renderer to react as if the OS was under memory pressure,
-/// via the same CDP call DevTools issues internally. Unlike `window.gc()`, this
-/// actually makes V8/Blink release freed pages back to the OS, because real pressure
-/// almost never reaches an individual background widget when the system overall has
-/// plenty of RAM free.
-pub fn simulate_memory_pressure(webview: &tauri::WebviewWindow) {
-    let Ok(window) = native_window(webview) else {
-        return;
-    };
-    if window.is_visible() {
+/// via the same CDP call DevTools issues internally. Because Chromium propagates
+/// `Memory.simulatePressureNotification` across a shared browser process pool, `can_fire` is
+/// verified both before queueing and again on the UI thread immediately before CDP dispatch.
+pub fn simulate_memory_pressure<F>(
+    webview: &tauri::WebviewWindow,
+    cached_hwnd: WindowHandle,
+    can_fire: F,
+) where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    let window = Window::from(cached_hwnd);
+    if window.is_visible() || !can_fire() {
         return;
     }
 
     webview
         .with_webview(move |platform_webview| {
-            // The window can become visible while the callback is queued on the UI thread.
-            if window.is_visible() {
+            // Re-check both this window and its shared browser pool on the UI thread right
+            // before issuing CDP so a newly shown sibling never takes a critical pressure hit.
+            if window.is_visible() || !can_fire() {
                 return;
             }
             let controller = platform_webview.controller();
@@ -267,6 +356,131 @@ pub fn simulate_memory_pressure(webview: &tauri::WebviewWindow) {
         .log_error();
 }
 
+pub fn register_process_failed_handler<F>(
+    webview: &tauri::WebviewWindow,
+    browser_pid: Arc<AtomicU32>,
+    on_failed: F,
+) -> Result<ProcessFailedGuard>
+where
+    F: Fn(ProcessFailedInfo) + Send + Sync + 'static,
+{
+    let registration = Arc::new(ProcessFailedRegistration::new());
+    let reg_for_ui = registration.clone();
+    let on_failed = Arc::new(on_failed);
+
+    webview.with_webview(move |platform_webview| {
+        if reg_for_ui.is_dropped() {
+            return;
+        }
+        let core_webview = match unsafe { platform_webview.controller().CoreWebView2() } {
+            Ok(core_webview) => core_webview,
+            Err(err) => {
+                log::warn!("Failed to get ICoreWebView2 for ProcessFailed registration: {err}");
+                return;
+            }
+        };
+
+        let mut pid = 0u32;
+        if unsafe { core_webview.BrowserProcessId(&mut pid) }.is_ok() && pid != 0 {
+            browser_pid.store(pid, Ordering::Release);
+        }
+
+        let reg_cb = reg_for_ui.clone();
+        let pid_cb = browser_pid.clone();
+        let on_failed_cb = on_failed.clone();
+        let handler =
+            webview2_com::ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+                if reg_cb.is_dropped() {
+                    return Ok(());
+                }
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut raw_kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if unsafe { args.ProcessFailedKind(&mut raw_kind) }.is_err() {
+                    return Ok(());
+                }
+                let mut reason = None;
+                let mut exit_code = None;
+                if let Ok(args2) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                    let mut raw_reason = COREWEBVIEW2_PROCESS_FAILED_REASON::default();
+                    if unsafe { args2.Reason(&mut raw_reason) }.is_ok() {
+                        reason = Some(raw_reason.0);
+                    }
+                    let mut raw_exit_code = 0i32;
+                    if unsafe { args2.ExitCode(&mut raw_exit_code) }.is_ok() {
+                        exit_code = Some(raw_exit_code);
+                    }
+                }
+                let mut current_pid = pid_cb.load(Ordering::Acquire);
+                if current_pid == 0
+                    && let Some(sender_wv) = sender.as_ref()
+                {
+                    let mut sender_pid = 0u32;
+                    if unsafe { sender_wv.BrowserProcessId(&mut sender_pid) }.is_ok()
+                        && sender_pid != 0
+                    {
+                        current_pid = sender_pid;
+                        pid_cb.store(sender_pid, Ordering::Release);
+                    }
+                }
+                on_failed_cb(ProcessFailedInfo {
+                    kind: map_process_failed_kind(raw_kind),
+                    reason,
+                    exit_code,
+                    browser_process_id: (current_pid != 0).then_some(current_pid),
+                });
+                Ok(())
+            }));
+
+        let mut raw_token = 0i64;
+        if let Err(err) = unsafe { core_webview.add_ProcessFailed(&handler, &mut raw_token) } {
+            log::warn!("Failed to register WebView2 ProcessFailed handler: {err}");
+            return;
+        }
+
+        if reg_for_ui.commit_token(raw_token) {
+            let _ = unsafe { core_webview.remove_ProcessFailed(raw_token) };
+        }
+    })?;
+
+    Ok(ProcessFailedGuard {
+        webview: webview.clone(),
+        registration,
+    })
+}
+
+fn map_process_failed_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> ProcessFailedKind {
+    match kind {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+            ProcessFailedKind::BrowserProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+            ProcessFailedKind::RenderProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+            ProcessFailedKind::RenderProcessUnresponsive
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
+            ProcessFailedKind::FrameRenderProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => {
+            ProcessFailedKind::UtilityProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED => {
+            ProcessFailedKind::SandboxHelperProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED => ProcessFailedKind::GpuProcessExited,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED => {
+            ProcessFailedKind::PpapiPluginProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED => {
+            ProcessFailedKind::PpapiBrokerProcessExited
+        }
+        _ => ProcessFailedKind::Unknown,
+    }
+}
+
 // SAFETY: HWND in windows 0.61 (tauri) and 0.62 (ours) share the same memory layout
 fn hwnd(webview: &tauri::WebviewWindow) -> Result<HWND> {
     Ok(HWND(webview.hwnd()?.0))
@@ -288,5 +502,22 @@ fn to_win32_rect(rect: &Rect) -> RECT {
         top: rect.top,
         right: rect.right,
         bottom: rect.bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_failed_registration_handles_drop_before_and_after_commit() {
+        let reg1 = ProcessFailedRegistration::new();
+        assert!(!reg1.commit_token(42));
+        assert_eq!(reg1.begin_drop(), Some(42));
+        assert_eq!(reg1.begin_drop(), None);
+
+        let reg2 = ProcessFailedRegistration::new();
+        assert_eq!(reg2.begin_drop(), None);
+        assert!(reg2.commit_token(99));
     }
 }

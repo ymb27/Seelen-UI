@@ -1,6 +1,7 @@
 use std::{
-    sync::{Arc, atomic::AtomicU8},
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use seelen_core::{
@@ -8,13 +9,13 @@ use seelen_core::{
     system_state::WindowHandle,
 };
 use tauri::{Emitter, Listener};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use uuid::Uuid;
 
 use crate::{
     app::get_app_handle,
+    error::ResultLogExt,
     get_tokio_handle,
-    resources::RESOURCES,
+    platform::window::Window,
     state::FULL_STATE,
     system_modules::monitors::MonitorManager,
     utils::lock_free::SyncHashMap,
@@ -23,18 +24,19 @@ use crate::{
         lifecycle::allocate_pod_generation,
         manager::WIDGET_MANAGER,
         notify_widget_statuses_change,
-        webview::{self, WidgetWebview},
+        recovery::{LivenessPongSlot, WIDGET_RECOVERY, allocate_liveness_ping_id},
+        webview::{self, DetachedProcessFailedGuard, WidgetWebview},
     },
 };
 
-const LIVENESS_PROVE_INTERVAL: Duration = Duration::from_secs(5);
+const LIVENESS_PROVE_INTERVAL_VISIBLE: Duration = Duration::from_secs(5);
+const LIVENESS_PROVE_INTERVAL_HIDDEN: Duration = Duration::from_secs(30);
 const LIVENESS_PROVE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
-const LIVENESS_PROVE_MAX_RETRIES: u8 = 5;
-// Grace period after session resume or soft_restart to let the webview finish reloading.
+// Grace period after session resume so liveness probes wait for session-resume reloads.
 const LIVENESS_RELOAD_GRACE_PERIOD: Duration = Duration::from_secs(10);
 // Hidden widgets may remain loaded for quick reopening. Periodically reclaim
-// their unused memory without interrupting visible widgets.
-const MEMORY_PRESSURE_INTERVAL: Duration = Duration::from_secs(30);
+// their unused memory only when the entire shared browser pool is hidden.
+const MEMORY_PRESSURE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct WidgetDeployment {
     pub definition: Arc<Widget>,
@@ -333,7 +335,36 @@ impl WidgetDeployment {
                     suspend_epoch,
                     owner_hwnd: pod.owner_hwnd,
                     definition,
-                    live: pod.live.clone(),
+                    pong_slot: pod.pong_slot.clone(),
+                })
+            })
+            .flatten()
+    }
+
+    /// Prepares an exact `(label, generation)` pod for out-of-lock recovery destruction by
+    /// detaching its `ProcessFailed` COM guard (to be dropped strictly BEFORE `destroy()`) and
+    /// returning its cloned handle, cached HWND, and whether a visible self-showing lazy window
+    /// (`@seelen/settings`) should auto-respawn after destruction.
+    /// Other lazy windows (popups, trigger-payload editors like `@seelen/icon-editor`, and
+    /// `PodSource::Runtime` dialogs) stay `Pending` / `Retired` until re-triggered with context.
+    pub fn take_destroy_target_for_generation(
+        &self,
+        label: &WidgetWebviewLabel,
+        generation: u64,
+    ) -> Option<DestroyRecoveryTarget> {
+        let is_self_showing_lazy_window = self.definition.id.as_str() == "@seelen/settings";
+        self.pods
+            .get(label, |pod| {
+                if pod.generation != generation {
+                    return None;
+                }
+                let window = pod.window.as_mut()?;
+                Some(DestroyRecoveryTarget {
+                    webview: window.handle(),
+                    cached_hwnd: window.cached_hwnd(),
+                    process_failed_guard: window.take_process_failed_guard(),
+                    respawn_if_visible: matches!(pod.source, PodSource::Static)
+                        && is_self_showing_lazy_window,
                 })
             })
             .flatten()
@@ -389,7 +420,7 @@ impl WidgetDeployment {
         });
     }
 
-    /// Collects reload snapshots (label, generation, handle) without calling `reload()` under lock.
+    /// Collects reload snapshots (label, generation, handle, data_dir) without calling `reload()` under lock.
     pub fn collect_reload_targets(&self) -> Vec<ReloadTarget> {
         self.pods
             .map(|(label, pod)| {
@@ -397,6 +428,7 @@ impl WidgetDeployment {
                     label: label.clone(),
                     generation: pod.generation,
                     webview: window.handle(),
+                    data_dir: window.data_dir().to_path_buf(),
                 })
             })
             .into_iter()
@@ -418,9 +450,52 @@ impl WidgetDeployment {
                     label: label.clone(),
                     generation: pod.generation,
                     webview: window.handle(),
+                    data_dir: window.data_dir().to_path_buf(),
                 })
             })
             .flatten()
+    }
+
+    /// Collects `(label, generation)` of active pods sharing the same WebView2 browser instance
+    /// (matched by `browser_pid` when known, falling back to `data_dir`).
+    pub fn collect_pods_in_environment(
+        &self,
+        data_dir: &Path,
+        browser_pid: Option<u32>,
+    ) -> Vec<(WidgetWebviewLabel, u64)> {
+        self.pods
+            .map(|(label, pod)| {
+                let window = pod.window.as_ref()?;
+                let same_pool = match (browser_pid, window.browser_process_id()) {
+                    (Some(target_pid), Some(pod_pid)) => target_pid == pod_pid,
+                    _ => window.data_dir() == data_dir,
+                };
+                same_pool.then(|| (label.clone(), pod.generation))
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Collects cached native HWNDs of pods belonging to the same browser pool so visibility
+    /// checks run strictly outside deployment/pod map locks.
+    pub fn collect_pool_hwnds(
+        &self,
+        data_dir: &Path,
+        browser_pid: Option<u32>,
+    ) -> Vec<WindowHandle> {
+        self.pods
+            .map(|(_, pod)| {
+                let window = pod.window.as_ref()?;
+                let same_pool = match (browser_pid, window.browser_process_id()) {
+                    (Some(target_pid), Some(pod_pid)) => target_pid == pod_pid,
+                    _ => window.data_dir() == data_dir,
+                };
+                same_pool.then(|| window.cached_hwnd())
+            })
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Collects pure metadata + cached HWND snapshots so `Window::id()` runs strictly outside locks.
@@ -457,6 +532,14 @@ pub struct ReloadTarget {
     pub label: WidgetWebviewLabel,
     pub generation: u64,
     pub webview: tauri::WebviewWindow,
+    pub data_dir: PathBuf,
+}
+
+pub struct DestroyRecoveryTarget {
+    pub webview: tauri::WebviewWindow,
+    pub cached_hwnd: WindowHandle,
+    pub process_failed_guard: Option<DetachedProcessFailedGuard>,
+    pub respawn_if_visible: bool,
 }
 
 pub struct PodDebugSnapshot {
@@ -480,7 +563,7 @@ pub struct StartClaim {
     pub suspend_epoch: u64,
     pub owner_hwnd: Option<WindowHandle>,
     pub definition: Arc<Widget>,
-    pub live: Arc<tokio::sync::Notify>,
+    pub pong_slot: Arc<LivenessPongSlot>,
 }
 
 pub struct WidgetPod {
@@ -492,10 +575,9 @@ pub struct WidgetPod {
     _status: WidgetStatus,
     owner_hwnd: Option<WindowHandle>,
 
-    live: Arc<tokio::sync::Notify>,
+    pong_slot: Arc<LivenessPongSlot>,
     liveness_prove_handle: Option<tokio::task::JoinHandle<()>>,
     memory_pressure_handle: Option<tokio::task::JoinHandle<()>>,
-    retries: Arc<AtomicU8>,
 }
 
 impl WidgetPod {
@@ -512,10 +594,9 @@ impl WidgetPod {
             window: None,
             _status: WidgetStatus::Pending,
             owner_hwnd,
-            live: Arc::new(tokio::sync::Notify::new()),
+            pong_slot: Arc::new(LivenessPongSlot::new()),
             liveness_prove_handle: None,
             memory_pressure_handle: None,
-            retries: Arc::new(AtomicU8::new(0)),
         }
     }
 
@@ -525,6 +606,16 @@ impl WidgetPod {
 
     pub fn hwnd(&self) -> Option<WindowHandle> {
         self.window.as_ref().map(WidgetWebview::cached_hwnd)
+    }
+
+    pub fn browser_process_id(&self) -> Option<u32> {
+        self.window
+            .as_ref()
+            .and_then(WidgetWebview::browser_process_id)
+    }
+
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.window.as_ref().map(|w| w.data_dir().to_path_buf())
     }
 
     pub fn can_claim_start(&self) -> bool {
@@ -557,11 +648,21 @@ impl WidgetPod {
             return;
         };
         let webview = window.handle();
+        let cached_hwnd = window.cached_hwnd();
+        let data_dir = window.data_dir().to_path_buf();
+        let label = self.label.clone();
+        let pod_generation = self.generation;
 
         let handle = get_tokio_handle().spawn(async move {
             loop {
                 tokio::time::sleep(MEMORY_PRESSURE_INTERVAL).await;
-                webview::simulate_memory_pressure(&webview);
+                let dir_check = data_dir.clone();
+                let lbl_check = label.clone();
+                webview::simulate_memory_pressure(&webview, cached_hwnd, move || {
+                    let browser_pid =
+                        WIDGET_MANAGER.pod_browser_pid_for_generation(&lbl_check, pod_generation);
+                    WIDGET_MANAGER.can_simulate_memory_pressure_for_pool(&dir_check, browser_pid)
+                });
             }
         });
 
@@ -569,61 +670,79 @@ impl WidgetPod {
     }
 
     fn start_liveness_prove(&mut self) {
-        let live = self.live.clone();
+        let Some(window) = &self.window else {
+            return;
+        };
+        let cached_hwnd = window.cached_hwnd();
+        let data_dir = window.data_dir().to_path_buf();
+        let pong_slot = self.pong_slot.clone();
         let label = self.label.clone();
         let pod_generation = self.generation;
-        let retries = self.retries.clone();
 
         let handle = get_tokio_handle().spawn(async move {
             let app = get_app_handle();
             let mut was_suspended = false;
+            let mut hidden_elapsed = Duration::ZERO;
 
             loop {
-                tokio::time::sleep(LIVENESS_PROVE_INTERVAL).await;
+                // Poll visibility every 5s via the cached HWND (direct Win32 bit check, never
+                // blocking Tokio workers on Wry `webview.hwnd()`), so hidden widgets still only
+                // emit JS pings every 30s while a newly shown frozen widget is caught within 5s.
+                tokio::time::sleep(LIVENESS_PROVE_INTERVAL_VISIBLE).await;
+
                 if !crate::platform::session::is_interactive() {
                     was_suspended = true;
+                    hidden_elapsed = Duration::ZERO;
                     continue;
                 }
 
-                // After session resume, reset state and wait for webview to finish reloading.
+                // After session resume, allow time for `recover_all_on_session_resume` to reload.
                 if was_suspended {
                     was_suspended = false;
-                    retries.store(0, std::sync::atomic::Ordering::SeqCst);
+                    hidden_elapsed = Duration::ZERO;
                     tokio::time::sleep(LIVENESS_RELOAD_GRACE_PERIOD).await;
                     continue;
                 }
 
-                let _ = app.emit_to(&label.raw, "internal::liveness-ping", ());
+                let is_visible = Window::from(cached_hwnd).is_visible();
+                if is_visible {
+                    hidden_elapsed = Duration::ZERO;
+                } else {
+                    hidden_elapsed = hidden_elapsed.saturating_add(LIVENESS_PROVE_INTERVAL_VISIBLE);
+                    if hidden_elapsed < LIVENESS_PROVE_INTERVAL_HIDDEN {
+                        continue;
+                    }
+                    hidden_elapsed = Duration::ZERO;
+                }
+
+                let browser_pid =
+                    WIDGET_MANAGER.pod_browser_pid_for_generation(&label, pod_generation);
+                let skip = WIDGET_RECOVERY.lock().should_skip_liveness_probe(
+                    &label,
+                    pod_generation,
+                    &data_dir,
+                    browser_pid,
+                    Instant::now(),
+                );
+                if skip {
+                    continue;
+                }
+
+                // Arm the oneshot waiter strictly BEFORE emitting ping so a fast pong can never
+                // race ahead and be lost.
+                let ping_id = allocate_liveness_ping_id();
+                let pong_rx = pong_slot.arm(ping_id);
+                let _ = app.emit_to(&label.raw, "internal::liveness-ping", ping_id);
 
                 tokio::select! {
-                    _ = live.notified() => {
-                        // Widget is healthy: reset consecutive failure counter.
-                        retries.store(0, std::sync::atomic::Ordering::SeqCst);
+                    res = pong_rx => {
+                        if res.is_err() {
+                            pong_slot.disarm(ping_id);
+                        }
                     }
                     _ = tokio::time::sleep(LIVENESS_PROVE_WAIT_TIMEOUT) => {
-                        let attempt = retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        log::warn!("Liveness prove failed for {label} (attempt {}/{LIVENESS_PROVE_MAX_RETRIES}), reloading webview.", attempt + 1);
-
-                        if attempt < LIVENESS_PROVE_MAX_RETRIES {
-                            WIDGET_MANAGER.soft_restart_pod(&label, Some(pod_generation));
-                        } else {
-                            log::error!("Liveness prove failed for {label} too many times, giving up.");
-                            let lang = rust_i18n::locale();
-                            let widget_name = RESOURCES
-                                .widgets
-                                .read_async(&label.widget_id, |_, w| {
-                                    w.metadata.display_name.get(&lang).to_string()
-                                })
-                                .await
-                                .unwrap_or_else(|| label.widget_id.to_string());
-                            app.dialog()
-                                .message(t!("widget_liveness.failed_description", widget_name = widget_name))
-                                .title(t!("widget_liveness.failed_title"))
-                                .kind(MessageDialogKind::Error)
-                                .buttons(MessageDialogButtons::Ok)
-                                .show(|_| {});
-                            break;
-                        }
+                        pong_slot.disarm(ping_id);
+                        WIDGET_MANAGER.report_liveness_timeout(&label, pod_generation, &data_dir);
                     }
                 }
             }
@@ -648,14 +767,31 @@ impl Drop for WidgetPod {
 /// Performs the out-of-lock webview creation and wires its event callbacks before committing it
 /// back into the pod. Safe to call without holding any deployment or pod locks.
 pub fn build_webview_for_claim(claim: &StartClaim) -> crate::error::Result<WidgetWebview> {
-    let window = WidgetWebview::create(&claim.definition, &claim.label, claim.owner_hwnd)?;
+    let mut window = WidgetWebview::create(&claim.definition, &claim.label, claim.owner_hwnd)?;
 
-    let live = claim.live.clone();
+    let pong_slot = claim.pong_slot.clone();
     window
         .inner
-        .listen("internal::liveness-pong", move |_event| {
-            live.notify_waiters();
+        .listen("internal::liveness-pong", move |event| {
+            let pong_id = serde_json::from_str::<Option<u64>>(event.payload())
+                .ok()
+                .flatten();
+            pong_slot.resolve(pong_id);
         });
+
+    let pf_label = claim.label.clone();
+    let pf_generation = claim.generation;
+    let pf_data_dir = window.data_dir().to_path_buf();
+    window
+        .attach_process_failed_handler(move |info| {
+            let label = pf_label.clone();
+            let data_dir = pf_data_dir.clone();
+            // Dispatch off the WebView2 UI thread so recovery never blocks STA message pumping.
+            std::thread::spawn(move || {
+                WIDGET_MANAGER.report_process_failed(&label, pf_generation, &data_dir, info);
+            });
+        })
+        .log_error();
 
     let label = claim.label.clone();
     let pod_generation = claim.generation;

@@ -153,9 +153,9 @@ impl BgWindowProc {
 
         let previous = session::set_interactive(is_interactive);
         if !previous && is_interactive {
-            // reload all pods webviews on session resume (strictly outside map locks)
+            // Route session resume through the unified recovery arbiter (Shell-first, deduplicated).
             std::thread::spawn(move || {
-                WIDGET_MANAGER.soft_restart_all_pods();
+                WIDGET_MANAGER.recover_all_on_session_resume();
             });
         }
     }

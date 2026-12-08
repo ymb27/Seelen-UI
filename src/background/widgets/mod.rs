@@ -4,6 +4,7 @@ pub mod loader;
 pub mod manager;
 pub mod permissions;
 pub mod popups;
+pub mod recovery;
 pub mod task_switcher;
 pub mod toolbar;
 pub mod wallpaper_manager;
@@ -312,6 +313,13 @@ fn apply_ready_drain_outcome(
         }
         ReadyDrainOutcome::ReadyImmediately => {
             WIDGET_MANAGER.set_status_if_generation(label, generation, WidgetStatus::Ready);
+            let data_dir = WIDGET_MANAGER.pod_data_dir_for_generation(label, generation);
+            recovery::WIDGET_RECOVERY.lock().on_pod_ready(
+                label,
+                generation,
+                data_dir.as_deref(),
+                Instant::now(),
+            );
             schedule_taskbar_popup_prewarm(&label.widget_id);
             Ok(())
         }
@@ -321,6 +329,13 @@ fn apply_ready_drain_outcome(
             batch,
         } => {
             WIDGET_MANAGER.set_status_if_generation(label, generation, WidgetStatus::Ready);
+            let data_dir = WIDGET_MANAGER.pod_data_dir_for_generation(label, generation);
+            recovery::WIDGET_RECOVERY.lock().on_pod_ready(
+                label,
+                generation,
+                data_dir.as_deref(),
+                Instant::now(),
+            );
             schedule_taskbar_popup_prewarm(&label.widget_id);
             drain_pending_triggers(
                 label,

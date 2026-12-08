@@ -4,7 +4,13 @@ mod windows;
 #[cfg(windows)]
 use self::windows as imp;
 
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use base64::Engine;
 use seelen_core::{
@@ -22,11 +28,23 @@ use crate::{
     platform::{shell, window::Window},
     state::FULL_STATE,
     utils::constants::SEELEN_COMMON,
+    widgets::recovery::ProcessFailedInfo,
 };
 
 pub struct WidgetWebview {
     pub inner: tauri::WebviewWindow,
     cached_hwnd: WindowHandle,
+    data_dir: PathBuf,
+    browser_pid: Arc<AtomicU32>,
+    #[cfg(windows)]
+    process_failed_guard: Option<imp::ProcessFailedGuard>,
+}
+
+/// Opaque RAII handle holding the WebView2 `ProcessFailed` COM subscription so callers can
+/// explicitly detach and unregister it BEFORE `tauri::WebviewWindow::destroy()` clears the window.
+pub struct DetachedProcessFailedGuard {
+    #[cfg(windows)]
+    _guard: imp::ProcessFailedGuard,
 }
 
 impl WidgetWebview {
@@ -104,6 +122,7 @@ impl WidgetWebview {
             builder = imp::set_owner(builder, &Window::from(owner));
         }
 
+        let data_dir = args.data_directory();
         let window = builder
             // wry silently denies new windows if no handler is set, so `target="_blank"` links
             // and `window.open` did nothing (tauri-plugin-shell used to intercept these clicks).
@@ -114,7 +133,7 @@ impl WidgetWebview {
                 }
                 tauri::webview::NewWindowResponse::Deny
             })
-            .data_directory(args.data_directory())
+            .data_directory(data_dir.clone())
             .additional_browser_args(&args.to_string())
             .build()?;
 
@@ -131,11 +150,58 @@ impl WidgetWebview {
         Ok(Self {
             inner: window,
             cached_hwnd,
+            data_dir,
+            browser_pid: Arc::new(AtomicU32::new(0)),
+            #[cfg(windows)]
+            process_failed_guard: None,
         })
     }
 
     pub fn cached_hwnd(&self) -> WindowHandle {
         self.cached_hwnd
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn browser_process_id(&self) -> Option<u32> {
+        let pid = self.browser_pid.load(Ordering::Acquire);
+        (pid != 0).then_some(pid)
+    }
+
+    /// Registers a native WebView2 `ProcessFailed` listener owned by this `WidgetWebview`.
+    /// Unregistered automatically before native window destruction on `Drop`.
+    pub fn attach_process_failed_handler<F>(&mut self, on_failed: F) -> Result<()>
+    where
+        F: Fn(ProcessFailedInfo) + Send + Sync + 'static,
+    {
+        #[cfg(windows)]
+        {
+            self.process_failed_guard = Some(imp::register_process_failed_handler(
+                &self.inner,
+                self.browser_pid.clone(),
+                on_failed,
+            )?);
+        }
+        #[cfg(not(windows))]
+        let _ = on_failed;
+        Ok(())
+    }
+
+    /// Detaches and returns the `ProcessFailed` COM registration guard so callers can drop it
+    /// strictly outside map locks and strictly BEFORE calling `tauri::WebviewWindow::destroy()`.
+    pub fn take_process_failed_guard(&mut self) -> Option<DetachedProcessFailedGuard> {
+        #[cfg(windows)]
+        {
+            self.process_failed_guard
+                .take()
+                .map(|_guard| DetachedProcessFailedGuard { _guard })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     /// Handle to the underlying webview, cheap to clone, safe to hold outside
@@ -189,13 +255,25 @@ pub fn lock_rasterization_scale_to_one(webview: &tauri::WebviewWindow) -> Result
     imp::lock_rasterization_scale_to_one(webview)
 }
 
-/// Makes the webview release the memory it is not using, as if the OS was under memory pressure.
-pub fn simulate_memory_pressure(webview: &tauri::WebviewWindow) {
-    imp::simulate_memory_pressure(webview)
+/// Makes the webview release unused memory when both it and its shared browser pool are hidden.
+/// Uses the pre-cached `WindowHandle` to avoid blocking Tokio workers on Wry `webview.hwnd()`.
+pub fn simulate_memory_pressure<F>(
+    webview: &tauri::WebviewWindow,
+    cached_hwnd: WindowHandle,
+    can_fire: F,
+) where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    imp::simulate_memory_pressure(webview, cached_hwnd, can_fire)
 }
 
 impl Drop for WidgetWebview {
     fn drop(&mut self) {
+        // Unregister COM ProcessFailed token BEFORE destroying `self.inner` so `with_webview`
+        // still reaches the live WebView2 controller instead of being skipped after window removal.
+        #[cfg(windows)]
+        drop(self.process_failed_guard.take());
+
         // Only destroy if Tauri's manager still holds this exact native window.
         // Matching by handle (not only by label) prevents a late Drop from an older
         // generation from destroying a newly created replacement with the same label,
