@@ -10,6 +10,7 @@ const widget = Widget.getCurrent();
 await widget.init({
   autoSizeByContent: root,
   closeOnHide: false,
+  hideOnFocusLoss: false,
 });
 
 mount(App, {

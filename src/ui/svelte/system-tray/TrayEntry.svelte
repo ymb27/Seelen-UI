@@ -10,9 +10,11 @@
   interface Props {
     item: SysTrayIcon;
     index: number;
+    onRightClick?: (item: SysTrayIcon) => void;
+    onPrimaryAction?: () => void;
   }
 
-  let { item, index }: Props = $props();
+  let { item, index, onRightClick, onPrimaryAction }: Props = $props();
 
   const sortable = createSortable({
     get id() {
@@ -49,22 +51,26 @@
     data-tooltip={item.tooltip || undefined}
     onclick={(e) => {
       if (e.detail !== 2) {
+        onPrimaryAction?.();
         sendAction(item.sessionId, SystrayIconAction.LeftClick);
       }
     }}
     ondblclick={(e) => {
       e.preventDefault();
       e.stopPropagation();
+      onPrimaryAction?.();
       sendAction(item.sessionId, SystrayIconAction.LeftDoubleClick);
     }}
     onauxclick={(e) => {
       // `auxclick` is also fired for the right button, already handled by `oncontextmenu`
       if (e.button === 1) {
+        onPrimaryAction?.();
         sendAction(item.sessionId, SystrayIconAction.MiddleClick);
       }
     }}
     oncontextmenu={(e) => {
       e.preventDefault();
+      onRightClick?.(item);
       sendAction(item.sessionId, SystrayIconAction.RightClick);
     }}
     onmouseenter={() => {

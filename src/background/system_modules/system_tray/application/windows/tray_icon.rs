@@ -358,6 +358,7 @@ impl TrayState {
             let _ = unsafe { AllowSetForegroundWindow(proc_id) };
             self.popup_placement.on_click(
                 Window::from(window_handle),
+                proc_id,
                 thread,
                 right_click_position.clone(),
             );

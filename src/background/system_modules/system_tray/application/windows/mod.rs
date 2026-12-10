@@ -66,8 +66,14 @@ impl SystemTraySystem for WindowsSystemTray {
         // hook, so react to the owner window being destroyed instead.
         let state = self.state.clone();
         HookManager::subscribe(move |(event, window)| match event {
-            WindowEvent::Destroyed => state.on_window_destroyed(window.handle()),
-            WindowEvent::Shown | WindowEvent::RectChanged => {
+            WindowEvent::Destroyed => {
+                state.on_window_destroyed(window.handle());
+                state.popup_placement.on_window_event(event, window);
+            }
+            WindowEvent::Shown
+            | WindowEvent::Uncloaked
+            | WindowEvent::RectChanged
+            | WindowEvent::Hidden => {
                 state.popup_placement.on_window_event(event, window);
             }
             _ => {}

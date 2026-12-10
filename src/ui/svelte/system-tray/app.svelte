@@ -1,6 +1,6 @@
 <script lang="ts">
   import { state as gState } from "./state.svelte";
-  import { invoke, SeelenCommand, Widget } from "@seelen-ui/lib";
+  import { invoke, SeelenCommand, SeelenEvent, subscribe, Widget } from "@seelen-ui/lib";
   import { DragDropProvider } from "@dnd-kit/svelte";
   import { move } from "@dnd-kit/helpers";
   import { onDestroy, onMount, untrack } from "svelte";
@@ -8,19 +8,68 @@
   import { t } from "libs/ui/svelte/utils/i18n";
   import TrayEntry from "./TrayEntry.svelte";
   import { getTrayViewIcons } from "./trayView.ts";
+  import { TrayFocusDismiss } from "./focusDismiss.ts";
 
   const widget = Widget.getCurrent();
   $effect(() => {
     widget.ready();
   });
 
+  const focusDismiss = new TrayFocusDismiss({
+    selfWindowId: widget.windowId,
+    onHide: () => {
+      widget.hide();
+    },
+  });
+
   let showPinned = $state(false);
   const items = $derived(getTrayViewIcons(gState.trayItems, showPinned));
-  onMount(() => widget.onVisibilityChange((visible) => {
-    if (!visible) {
-      showPinned = false;
-    }
-  }));
+  onMount(() => {
+    focusDismiss.setVisible(widget.visible);
+    const unlistenVisibility = widget.onVisibilityChange((visible) => {
+      focusDismiss.setVisible(visible);
+      if (!visible) {
+        showPinned = false;
+      }
+    });
+
+    let active = true;
+    let receivedWindowsEvent = false;
+    const unsubs: (() => void)[] = [];
+
+    (async () => {
+      const [unsubFocus, unsubWindows] = await Promise.all([
+        subscribe(SeelenEvent.GlobalFocusChanged, ({ payload }) => {
+          focusDismiss.onFocusChanged(payload);
+        }),
+        subscribe(SeelenEvent.UserAppWindowsChanged, ({ payload }) => {
+          receivedWindowsEvent = true;
+          focusDismiss.setInteractiveWindowIds(payload.map((win) => win.id));
+        }),
+      ]);
+
+      if (!active) {
+        unsubFocus();
+        unsubWindows();
+        return;
+      }
+      unsubs.push(unsubFocus, unsubWindows);
+
+      const windows = await invoke(SeelenCommand.GetUserAppWindows);
+      if (active && !receivedWindowsEvent) {
+        focusDismiss.setInteractiveWindowIds(windows.map((win) => win.id));
+      }
+    })().catch(console.error);
+
+    return () => {
+      active = false;
+      unlistenVisibility();
+      focusDismiss.dispose();
+      for (const unsub of unsubs.splice(0)) {
+        unsub();
+      }
+    };
+  });
 
   // Workaround for https://github.com/clauderic/dnd-kit/issues/2112
   const manager = createDragDropManager();
@@ -78,7 +127,12 @@
 >
   <DragDropProvider {manager} onDragOver={handleDragOver} onDragEnd={handleDragEnd}>
     {#each itemsSnapshot as item, index (item.sessionId)}
-      <TrayEntry {item} {index} />
+      <TrayEntry
+        {item}
+        {index}
+        onRightClick={(icon) => focusDismiss.onRightClick(icon)}
+        onPrimaryAction={() => focusDismiss.onPrimaryAction()}
+      />
     {:else}
       <p class="system-tray-empty" role="status">{$t(showPinned ? "no_pinned_icons" : "no_hidden_icons")}</p>
     {/each}

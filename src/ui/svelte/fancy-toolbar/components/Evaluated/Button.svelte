@@ -56,6 +56,7 @@
   }}
   oncontextmenu={(e) => {
     if (onContextMenuExec) {
+      e.preventDefault();
       e.stopPropagation(); // avoid opening the context menu of the module/item
       evalActionSanboxed(parentId, onContextMenuExec, {});
     }
