@@ -14,7 +14,8 @@ use crate::{
 };
 
 use super::domain::{
-    SystemTrayEvent, SystemTraySystem, TrayIconConfig, apply_configs, reorder_configs, set_promoted,
+    SystemTrayEvent, SystemTraySystem, TrayIconConfig, apply_configs, reorder_configs,
+    set_promoted, set_version,
 };
 
 #[cfg(windows)]
@@ -48,8 +49,32 @@ impl SystemTrayManager {
     }
 
     fn init(&mut self) -> Result<()> {
-        *self.configs.lock() = self.load_configs();
-        self.platform.init(Self::send)
+        let configs = self.load_configs();
+        let known_versions = configs
+            .iter()
+            .filter_map(|config| Some((config.key.clone(), config.version?)))
+            .collect();
+        *self.configs.lock() = configs;
+        self.platform.init(known_versions, |event| match event {
+            // only reported once the manager exists: the icons come later through the IPC
+            SystemTrayEvent::VersionNegotiated { key, version } => {
+                Self::instance().remember_version(&key, version);
+            }
+            event => Self::send(event),
+        })
+    }
+
+    /// Stores the protocol version negotiated by an icon, to restore it on the next sessions.
+    fn remember_version(&self, key: &str, version: u32) {
+        let mut configs = self.configs.lock();
+        update_configs_atomically(
+            &mut configs,
+            |next| {
+                set_version(next, key, version);
+            },
+            storage::save,
+        )
+        .log_error();
     }
 
     /// Stored settings, imported from the OS the first time.
@@ -145,6 +170,9 @@ fn update_configs_atomically(
 ) -> Result<()> {
     let mut next = configs.clone();
     mutate(&mut next);
+    if next == *configs {
+        return Ok(());
+    }
     persist(&next)?;
     *configs = next;
     Ok(())
@@ -159,6 +187,7 @@ mod tests {
         let mut configs = vec![TrayIconConfig {
             key: "a".into(),
             is_promoted: false,
+            version: None,
         }];
         let err = update_configs_atomically(
             &mut configs,
@@ -170,10 +199,31 @@ mod tests {
     }
 
     #[test]
+    fn version_updates_preserve_pinning_and_only_commit_after_save() {
+        let mut configs = vec![TrayIconConfig {
+            key: "a".into(),
+            is_promoted: true,
+            version: Some(3),
+        }];
+        let update = |next: &mut Vec<TrayIconConfig>| {
+            set_version(next, "a", 4);
+        };
+        assert!(
+            update_configs_atomically(&mut configs, update, |_| Err("disk full".into())).is_err()
+        );
+        assert_eq!(configs[0].version, Some(3));
+        update_configs_atomically(&mut configs, update, |_| Ok(())).unwrap();
+        assert_eq!(configs[0].version, Some(4));
+        assert!(configs[0].is_promoted);
+        update_configs_atomically(&mut configs, update, |_| panic!("unchanged version")).unwrap();
+    }
+
+    #[test]
     fn successful_persist_commits_in_memory_configs() {
         let mut configs = vec![TrayIconConfig {
             key: "a".into(),
             is_promoted: false,
+            version: None,
         }];
         let mut saved_snapshot = Vec::new();
         update_configs_atomically(

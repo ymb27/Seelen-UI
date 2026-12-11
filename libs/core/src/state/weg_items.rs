@@ -454,13 +454,9 @@ fn merge_app_item(existing: &mut WegItemData, duplicate: WegItemData) {
         existing.path = duplicate.path;
     }
 
-    if !was_pinned && existing.relaunch.is_none() {
-        existing.relaunch = duplicate.relaunch;
-    } else if was_pinned
-        && dup_pinned
-        && existing.relaunch.is_none()
+    if existing.relaunch.is_none()
         && duplicate.relaunch.is_some()
-        && is_shortcut_path(&existing.path)
+        && (!was_pinned || (dup_pinned && is_shortcut_path(&existing.path)))
     {
         existing.relaunch = duplicate.relaunch;
     }
@@ -495,11 +491,11 @@ pub struct OldWegItemData {
     pub relaunch_program: String,
     /// arguments to be passed to the relaunch program
     pub relaunch_args: Option<RelaunchArguments>,
-    /// path where ejecute the relaunch command
+    /// path where execute the relaunch command
     pub relaunch_in: Option<PathBuf>,
     /// display name of the item
     pub display_name: String,
-    /// This intention is to prevent pinned state change, when this is neccesary
+    /// This intention is to prevent pinned state change, when this is necessary
     #[serde(skip_deserializing)]
     pub pin_disabled: bool,
 }

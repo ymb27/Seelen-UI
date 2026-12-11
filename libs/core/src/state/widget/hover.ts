@@ -1,9 +1,13 @@
 import type { Rect } from "@seelen-ui/types";
-import { invoke, SeelenCommand, SeelenEvent, subscribe, type UnSubscriber } from "../../handlers/mod.ts";
 import { debounce, type DebouncedFunction } from "../../utils/async.ts";
 
 /** A hover popup hides after the cursor stays out of it (and its anchor) this long. */
 const HOVER_OUT_GRACE_MS = 150;
+
+interface HoverPointer {
+  subscribe(onMove: (x: number, y: number) => void): Promise<() => void>;
+  position(): Promise<{ x: number; y: number }>;
+}
 
 /**
  * Dismissal of a popup opened by a `Hover` trigger: hides it once the cursor leaves the popup,
@@ -12,22 +16,13 @@ const HOVER_OUT_GRACE_MS = 150;
  * The listener only exists while armed (a hover-triggered popup is visible), so idle popups cost nothing.
  */
 export class HoverDismissal {
-  private anchor: Rect | null = null;
-  private unlisten: Promise<UnSubscriber> | null = null;
-  private pointerRevision = 0;
+  private stopListening: (() => void) | null = null;
   private readonly hideDelayed: DebouncedFunction<() => void>;
 
   constructor(
     private readonly popupRect: () => Rect,
     private readonly hide: () => Promise<void>,
-    private readonly mouse: {
-      position: () => Promise<[number, number]>;
-      listen: (onMove: (x: number, y: number) => void) => Promise<UnSubscriber>;
-    } = {
-      position: (): Promise<[number, number]> => invoke(SeelenCommand.GetMousePosition),
-      listen: (onMove: (x: number, y: number) => void): Promise<UnSubscriber> =>
-        subscribe(SeelenEvent.GlobalMouseMove, ({ payload: [x, y] }) => onMove(x, y)),
-    },
+    private readonly pointer: HoverPointer,
   ) {
     this.hideDelayed = debounce(() => {
       this.stop();
@@ -37,38 +32,42 @@ export class HoverDismissal {
 
   /** Arms (or re-anchors) the dismissal. */
   start(anchor: Rect | null): void {
-    this.anchor = anchor;
-    this.hideDelayed.cancel();
-    if (!this.unlisten) {
-      const listener = this.mouse.listen((x, y) => {
-        if (this.unlisten === listener) this.checkPointer(x, y);
-      });
-      this.unlisten = listener;
-    }
+    this.stop();
+    let active = true;
+    let movedSinceSample = false;
+    // Already broadcasted by the backend at ~10fps, in physical pixels.
+    const unlisten = this.pointer.subscribe((x, y) => {
+      if (!active) return;
+      movedSinceSample = true;
+      this.checkPosition(x, y, anchor);
+    });
+    this.stopListening = (): void => {
+      active = false;
+      unlisten.then((unsubscribe) => unsubscribe()).catch(console.error);
+    };
 
-    // Movement events only report changes. The pointer can already be outside when a slow popup opens.
-    const revision = ++this.pointerRevision;
-    this.unlisten.then(() => this.mouse.position()).then(([x, y]) => {
-      if (this.pointerRevision === revision) this.checkPointer(x, y);
+    // Listen first, then sample: the cursor may already be stationary outside a slow-opening popup.
+    unlisten.then(async () => {
+      if (!active) return;
+      movedSinceSample = false;
+      const { x, y } = await this.pointer.position();
+      if (active && !movedSinceSample) this.checkPosition(x, y, anchor);
     }).catch(console.error);
   }
 
-  /** Releases the listener. */
-  stop(): void {
-    this.pointerRevision++;
-    this.hideDelayed.cancel();
-    const unlisten = this.unlisten;
-    this.unlisten = null;
-    unlisten?.then((unsubscribe) => unsubscribe()).catch(console.error);
-  }
-
-  private checkPointer(x: number, y: number): void {
-    this.pointerRevision++;
-    if (isInsideHoverBridge(x, y, this.popupRect(), this.anchor)) {
+  private checkPosition(x: number, y: number, anchor: Rect | null): void {
+    if (isInsideHoverBridge(x, y, this.popupRect(), anchor)) {
       this.hideDelayed.cancel();
     } else if (!this.hideDelayed.pending()) {
       this.hideDelayed();
     }
+  }
+
+  /** Releases the listener. */
+  stop(): void {
+    this.hideDelayed.cancel();
+    this.stopListening?.();
+    this.stopListening = null;
   }
 }
 

@@ -30,6 +30,10 @@ export class Widget_4 extends Widget_3 {
   private _visibilityToken = 0;
   protected _visible = false;
 
+  protected get visibilityToken(): number {
+    return this._visibilityToken;
+  }
+
   /** Cancels any pending idle-close timer synchronously. */
   protected cancelScheduledClose(): void {
     if (this._idleCloseTimer !== null) {

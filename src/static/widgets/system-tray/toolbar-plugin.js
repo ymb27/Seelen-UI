@@ -35,6 +35,7 @@ const items = trayIcons
       onDoubleClick,
       onAuxClick,
       onContextMenu,
+      blinking: icon.isBlinking,
       content: icon.iconPath
         ? Image({
           path: icon.iconPath,

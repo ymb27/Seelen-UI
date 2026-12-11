@@ -13,6 +13,7 @@ const triggerListenRejectDelayMs = 20;
 const triggerListenResolveDelayMs = 30;
 const invokedCommands: string[] = [];
 const idleCloseArgs: Array<Record<string, unknown> | undefined> = [];
+const completedAt = (index: number): number => Number(idleCloseArgs[index]?.completedTriggers);
 const inhibitArgs: Array<Record<string, unknown> | undefined> = [];
 const dataset: Record<string, string> = {};
 let nextIdleCloseResults: boolean[] = [true];
@@ -236,13 +237,13 @@ test("opt-in arbitrated idle close retries on decline and serializes consecutive
 
   const webviewLabel = testWindow.metadata.currentWebview.label;
   // Mirrors Rust `encode_trigger_eval_script` single-path Tauri 2.12.0 instance eval dispatcher.
-  const runInstanceEval = (p: Record<string, unknown>, d: string | null): void => {
+  const runInstanceEval = (p: Record<string, unknown>, d: string | null, event = "widget::triggered"): void => {
     if (d !== null && globalThis.__SLU_ACTIVE_DOC_ID !== d) return;
     const w = globalThis.window as unknown as Record<string, unknown>;
     const r = w["__internal_unstable_listeners_object_id__"] as
       | Record<string, Record<string, { target?: { kind?: string; label?: string }; handlerId: number }>>
       | undefined;
-    const m = r && r["widget::triggered"];
+    const m = r && r[event];
     const i = w.__TAURI_INTERNALS__ as typeof testWindow | undefined;
     if (!m || !i || typeof i.runCallback !== "function") return;
     for (const k of Object.getOwnPropertyNames(m)) {
@@ -490,6 +491,36 @@ test("opt-in arbitrated idle close retries on decline and serializes consecutive
     inhibitArgs.map((a) => a?.inhibited),
     [true, false],
   );
+
+  // Cancellation before the queued open runs must not leak its idle-close lease or skip its ack.
+  invokedCommands.length = 0;
+  idleCloseArgs.length = 0;
+  runInstanceEval({ source: "Click" }, registeredDocumentId);
+  runInstanceEval({}, registeredDocumentId, "widget::dismissed");
+  await wait(100);
+  assertEquals(widget.visible, false);
+  assert(!invokedCommands.includes("plugin:window|show"));
+  assertEquals(idleCloseArgs.length, 1);
+  runInstanceEval({ source: "Click" }, registeredDocumentId);
+  await wait(20);
+  assertEquals(widget.visible, true);
+  runInstanceEval({}, registeredDocumentId, "widget::dismissed");
+  await wait(100);
+  assertEquals(widget.visible, false);
+  assertEquals(idleCloseArgs.length, 2);
+  assertEquals(completedAt(1), completedAt(0) + 1);
+
+  // A click supersedes a queued hover, but two real clicks still toggle twice.
+  invokedCommands.length = 0;
+  runInstanceEval({ source: "Hover" }, registeredDocumentId);
+  runInstanceEval({ source: "Click" }, registeredDocumentId);
+  await wait(20);
+  assertEquals(widget.visible, true);
+  assertEquals(invokedCommands.filter((cmd) => cmd === "plugin:window|show").length, 1);
+  assert(!invokedCommands.includes("plugin:window|hide"));
+  await widget.hide();
+  await wait(100);
+  assertEquals(completedAt(2), completedAt(1) + 2);
 });
 
 test("idle-close recovers from pre-Ready lease cycles and lost release confirmations", async () => {

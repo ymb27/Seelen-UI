@@ -48,6 +48,7 @@
   <button
     class="system-tray-item"
     data-skin="transparent"
+    data-blinking={item.isBlinking}
     data-tooltip={item.tooltip || undefined}
     onclick={(e) => {
       if (e.detail !== 2) {

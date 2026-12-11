@@ -6,7 +6,7 @@ mod util;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -21,7 +21,10 @@ use crate::{
     error::Result,
     platform::hook::{HookManager, WindowEvent},
     system_modules::system_tray::domain::{SystemTrayEvent, SystemTraySystem, TrayIconConfig},
-    utils::lock_free::{SyncHashMap, TracedMutex},
+    utils::{
+        keyed_debounce::KeyedDebounce,
+        lock_free::{SyncHashMap, TracedMutex},
+    },
     windows_api::WindowsApi,
 };
 
@@ -32,6 +35,9 @@ const NOTIFY_ICON_SETTINGS: &str = "Control Panel\\NotifyIconSettings";
 /// Low-frequency fallback interval for full-table dead-icon pruning when incoming tray IPC events
 /// report no visible changes (e.g. apps polling `NIM_MODIFY` every second).
 const PRUNE_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
+/// Time without a new (non null) image after which a blinking icon is considered stopped.
+/// Must outlast a full blink cycle (apps usually toggle every ~500ms).
+const BLINK_END_DELAY: Duration = Duration::from_millis(1500);
 
 type EventCallback = Box<dyn Fn(SystemTrayEvent) + Send + Sync>;
 
@@ -44,23 +50,27 @@ pub struct WindowsSystemTray {
 impl SystemTraySystem for WindowsSystemTray {
     fn create() -> Self {
         Self {
-            state: Arc::new(TrayState {
-                icons: SyncHashMap::new(),
-                owners: SyncHashMap::new(),
-                images: SyncHashMap::new(),
-                popup_placement: PopupPlacement::new(),
-                prune_gate: TrayPruneGate::new(PRUNE_FALLBACK_INTERVAL),
-                on_event: OnceLock::new(),
-            }),
+            state: Arc::new(TrayState::new()),
             _loader: None,
         }
     }
 
-    fn init<F>(&mut self, on_event: F) -> Result<()>
+    fn init<F>(&mut self, known_versions: HashMap<String, u32>, on_event: F) -> Result<()>
     where
         F: Fn(SystemTrayEvent) + Send + Sync + 'static,
     {
         let _ = self.state.on_event.set(Box::new(on_event));
+        self.state.known_versions.replace(known_versions);
+
+        let state = Arc::downgrade(&self.state);
+        let _ = self.state.blink_end.set(KeyedDebounce::new(
+            BLINK_END_DELAY,
+            move |session_id: String| {
+                if let Some(state) = Weak::upgrade(&state) {
+                    state.stop_blinking(&session_id);
+                }
+            },
+        ));
 
         // Explorer drops the icons of dead windows without notifying the
         // hook, so react to the owner window being destroyed instead.
@@ -129,6 +139,7 @@ impl SystemTraySystem for WindowsSystemTray {
             configs.push(TrayIconConfig {
                 key,
                 is_promoted: entry.is_promoted,
+                version: None,
             });
         }
         Ok(configs)
@@ -148,13 +159,35 @@ pub(super) struct TrayState {
     images: SyncHashMap<String, HashMap<isize, SavedIconImage>>,
     popup_placement: PopupPlacement,
     prune_gate: TrayPruneGate,
+    /// Protocol version last negotiated by each icon key (see `TrayIconConfig::version`), to
+    /// restore it on icons found again through `NIM_MODIFY`.
+    known_versions: SyncHashMap<String, u32>,
     on_event: OnceLock<EventCallback>,
+    /// Ends the blink of each icon once it keeps its image (see `TrayState::stop_blinking`).
+    blink_end: OnceLock<KeyedDebounce<String>>,
 }
 
 impl TrayState {
+    fn new() -> Self {
+        Self {
+            icons: SyncHashMap::new(),
+            owners: SyncHashMap::new(),
+            images: SyncHashMap::new(),
+            popup_placement: PopupPlacement::new(),
+            prune_gate: TrayPruneGate::new(PRUNE_FALLBACK_INTERVAL),
+            known_versions: SyncHashMap::new(),
+            on_event: OnceLock::new(),
+            blink_end: OnceLock::new(),
+        }
+    }
+
     fn notify_changed(&self) {
+        self.emit(SystemTrayEvent::Changed);
+    }
+
+    fn emit(&self, event: SystemTrayEvent) {
         if let Some(on_event) = self.on_event.get() {
-            on_event(SystemTrayEvent::Changed);
+            on_event(event);
         }
     }
 
@@ -168,6 +201,23 @@ impl TrayState {
             if self.prune_dead_icons() {
                 self.notify_changed();
             }
+        }
+    }
+
+    /// Ends the blink of an icon, called once it stopped alternating its image with a null one.
+    fn stop_blinking(&self, session_id: &str) {
+        let stopped = self
+            .icons
+            .with_lock(|icons| match icons.get_mut(session_id) {
+                Some(icon) if icon.is_blinking => {
+                    icon.is_blinking = false;
+                    true
+                }
+                _ => false,
+            });
+        if stopped {
+            log::trace!("Tray icon stopped blinking: {session_id}");
+            self.notify_changed();
         }
     }
 

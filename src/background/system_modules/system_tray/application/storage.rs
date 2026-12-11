@@ -63,15 +63,17 @@ mod tests {
             TrayIconConfig {
                 key: "app_a::1".into(),
                 is_promoted: true,
+                version: Some(4),
             },
             TrayIconConfig {
                 key: "app_b::2".into(),
                 is_promoted: false,
+                version: None,
             },
         ];
         save_to_path(&path, &configs).unwrap();
         let loaded = load_from_path(&path).unwrap().unwrap();
-        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded, configs);
         assert_eq!(loaded[0].key, "app_a::1");
         assert!(loaded[0].is_promoted);
         assert_eq!(loaded[1].key, "app_b::2");
@@ -95,6 +97,7 @@ mod tests {
         let configs = vec![TrayIconConfig {
             key: "app_a::1".into(),
             is_promoted: true,
+            version: Some(4),
         }];
         assert!(save_to_path(&target_as_dir, &configs).is_err());
 

@@ -119,6 +119,9 @@ slu_events_declaration! {
 
     @queued()
     WidgetTriggered(WidgetTriggerPayload) as "widget::triggered",
+    // Sent to a popup widget to hide it and cancel its in-progress trigger (see `DismissWidget`).
+    @queued()
+    WidgetDismissed as "widget::dismissed",
 
     // Radios
     RadiosChanged(Vec<RadioDevice>) as "radio::changed",
@@ -139,6 +142,9 @@ slu_events_declaration! {
     @queued()
     WegAddItem(WegItemData) as "weg::add-item",
     WegItemsChanged(WegItems) as "weg::items-changed",
+
+    // Jump Lists
+    JumpListsChanged as "jump-lists::changed",
 
     // Trash Bin
     TrashBinChanged(TrashBinInfo) as "trash-bin::changed",

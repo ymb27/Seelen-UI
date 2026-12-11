@@ -324,8 +324,10 @@ impl VdManager {
     fn add_to_current_workspace(&self, window: &Window) {
         let window_id = window.handle();
         // Win32 calls are done before taking the lock
-        if !window.is_window() {
-            return; // already destroyed
+        // already destroyed, or the UAC prompt: it belongs to no workspace and restoring it
+        // would open the prompt
+        if !window.is_window() || window.is_uac_prompt() {
+            return;
         }
         let identity = window.id();
         let monitor_id = window.monitor().stable_id();
@@ -1105,13 +1107,15 @@ mod tests {
     use crate::utils::lock_free::TracedMutex;
     use std::sync::Barrier;
 
+    type HideGate = (WindowIdentity, Arc<Barrier>, Arc<Barrier>);
+
     struct MockWindowOps {
         minimized: TracedMutex<HashMap<WindowIdentity, bool>>,
         fail_hide: TracedMutex<Option<WindowIdentity>>,
         fail_restore: TracedMutex<Option<WindowIdentity>>,
         panic_on_hide: TracedMutex<Option<WindowIdentity>>,
         log: TracedMutex<Vec<String>>,
-        hide_gate: TracedMutex<Option<(WindowIdentity, Arc<Barrier>, Arc<Barrier>)>>,
+        hide_gate: TracedMutex<Option<HideGate>>,
     }
 
     impl MockWindowOps {

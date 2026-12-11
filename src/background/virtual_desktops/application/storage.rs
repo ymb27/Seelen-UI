@@ -76,8 +76,10 @@ mod tests {
     fn workspaces_storage_roundtrips_atomically() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("workspaces2.json");
-        let mut state = VirtualDesktops::default();
-        state.switching = false;
+        let state = VirtualDesktops {
+            switching: false,
+            ..Default::default()
+        };
 
         save_state_to_path(&path, &state).unwrap();
         let loaded = load_stored_from_path(&path).unwrap();

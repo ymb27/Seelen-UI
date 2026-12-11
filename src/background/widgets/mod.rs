@@ -20,12 +20,12 @@ use std::{
 use seelen_core::{
     Rect,
     handlers::SeelenEvent,
-    resource::ResourceId,
+    resource::{ResourceId, WidgetId},
     state::{
         Alignment, WidgetDebugInfo, WidgetInstanceMode, WidgetStatus, WidgetTriggerPayload,
         context_menu::ContextMenu, dialog::Dialog,
     },
-    system_state::{AppBarEdge, WindowHandle, WindowIdentity, ZOrder},
+    system_state::{AppBarEdge, MonitorId, WindowHandle, WindowIdentity, ZOrder},
 };
 use tauri::Manager;
 
@@ -47,6 +47,28 @@ use crate::{
         webview::WidgetWebviewLabel,
     },
 };
+
+/// Ensures the ids needed to address a widget instance are present, according to its instance mode.
+fn validate_instance_args(
+    mode: &WidgetInstanceMode,
+    monitor_id: Option<&MonitorId>,
+    instance_id: Option<&uuid::Uuid>,
+) -> Result<()> {
+    match mode {
+        WidgetInstanceMode::Single => {}
+        WidgetInstanceMode::ReplicaByMonitor => {
+            if monitor_id.is_none() {
+                return Err("Monitor id is required for replica by monitor widgets".into());
+            }
+        }
+        WidgetInstanceMode::Multiple => {
+            if instance_id.is_none() {
+                return Err("Instance id is required for multiple instance widgets".into());
+            }
+        }
+    }
+    Ok(())
+}
 
 fn trigger_widget_inner(
     mut payload: WidgetTriggerPayload,
@@ -78,25 +100,20 @@ fn trigger_widget_inner(
         payload.instance_id.as_ref(),
     );
 
-    // Validate static target constraints before enqueuing or touching pods.
-    match widget.instances {
-        WidgetInstanceMode::Single => {}
-        WidgetInstanceMode::ReplicaByMonitor => {
-            let Some(target_monitor) = payload.monitor_id.as_ref() else {
-                return Err("Monitor id is required for replica by monitor widgets".into());
-            };
-            let connected = MonitorManager::instance().get_cached_ids();
-            if !connected.contains(target_monitor)
-                || !state.is_widget_enable_on_monitor(&payload.id, target_monitor)
-            {
-                WIDGET_LIFECYCLE.lock().prune_if_inactive(&label);
-                return Err("Widget is not enabled on the requested monitor".into());
-            }
-        }
-        WidgetInstanceMode::Multiple => {
-            if payload.instance_id.is_none() {
-                return Err("Instance id is required for multiple instance widgets".into());
-            }
+    validate_instance_args(
+        &widget.instances,
+        payload.monitor_id.as_ref(),
+        payload.instance_id.as_ref(),
+    )?;
+    if let (WidgetInstanceMode::ReplicaByMonitor, Some(target_monitor)) =
+        (&widget.instances, payload.monitor_id.as_ref())
+    {
+        let connected = MonitorManager::instance().get_cached_ids();
+        if !connected.contains(target_monitor)
+            || !state.is_widget_enable_on_monitor(&payload.id, target_monitor)
+        {
+            WIDGET_LIFECYCLE.lock().prune_if_inactive(&label);
+            return Err("Widget is not enabled on the requested monitor".into());
         }
     }
 
@@ -173,33 +190,13 @@ fn trigger_widget_inner(
         TriggerDecision::RejectedSuspended => {
             return Err("Widgets were suspended before trigger could dispatch".into());
         }
-        TriggerDecision::EmitNow {
-            generation,
-            doc_epoch,
-            document_id,
-            payload,
-        } => {
-            log::trace!("Emitting trigger to active generation {generation}: {label}");
-            if let Err(err) = emit_trigger_to_generation(
-                &label,
-                generation,
-                suspend_epoch,
-                document_id.as_deref(),
-                &payload,
-            ) {
-                WIDGET_LIFECYCLE
-                    .lock()
-                    .rollback_failed_emit(&label, generation, doc_epoch);
-                return Err(err);
-            }
-        }
-        TriggerDecision::RetryDrain {
+        TriggerDecision::Drain {
             generation,
             doc_epoch,
             document_id,
             batch,
         } => {
-            log::trace!("Redraining queued triggers in FIFO order for gen {generation}: {label}");
+            log::trace!("Dispatching triggers in FIFO order for gen {generation}: {label}");
             drain_pending_triggers(
                 &label,
                 generation,
@@ -241,17 +238,21 @@ fn trigger_widget_inner(
 ///    older bundled SDKs, and direct `widget::triggered` subscribers) receives each trigger once.
 fn encode_trigger_eval_script(
     target_label: &str,
-    payload: &WidgetTriggerPayload,
+    payload: Option<&WidgetTriggerPayload>,
     document_id: Option<&str>,
 ) -> Result<String> {
-    let payload_json = serde_json::to_string(payload)?
+    let payload_json = serde_json::to_string(&payload)?
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
     let doc_json = serde_json::to_string(&document_id)?
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
     let label_json = serde_json::to_string(target_label)?;
-    let event_json = serde_json::to_string(SeelenEvent::WidgetTriggered)?;
+    let event_json = serde_json::to_string(if payload.is_some() {
+        SeelenEvent::WidgetTriggered
+    } else {
+        SeelenEvent::WidgetDismissed
+    })?;
     Ok(format!(
         "(function(p,d,lbl){{\
 if(d!==null&&globalThis.__SLU_ACTIVE_DOC_ID!==d)return;\
@@ -284,7 +285,7 @@ fn emit_trigger_to_generation(
     generation: u64,
     expected_suspend_epoch: u64,
     document_id: Option<&str>,
-    payload: &WidgetTriggerPayload,
+    payload: Option<&WidgetTriggerPayload>,
 ) -> Result<()> {
     if GAME_MODE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
         || WIDGET_MANAGER.current_suspend_epoch() != expected_suspend_epoch
@@ -478,23 +479,28 @@ fn drain_pending_triggers(
     mut document_id: Option<String>,
     mut batch: Vec<WidgetTriggerPayload>,
 ) -> Result<()> {
+    let mut result = Ok(());
     loop {
         let mut iter = batch.into_iter();
         while let Some(payload) = iter.next() {
-            log::info!("Emitting pending trigger for {label} (gen={generation})");
+            log::trace!("Emitting queued trigger for {label} (gen={generation})");
             if let Err(err) = emit_trigger_to_generation(
                 label,
                 generation,
                 expected_suspend_epoch,
                 document_id.as_deref(),
-                &payload,
+                Some(&payload),
             ) {
                 let mut unsent = Vec::with_capacity(1 + iter.len());
                 unsent.push(payload);
                 unsent.extend(iter);
-                WIDGET_LIFECYCLE
+                if WIDGET_LIFECYCLE
                     .lock()
-                    .abort_drain_requeue(label, generation, doc_epoch, unsent);
+                    .abort_drain_requeue(label, generation, doc_epoch, unsent)
+                {
+                    result = Err(err);
+                    break;
+                }
                 return Err(err);
             }
         }
@@ -505,6 +511,19 @@ fn drain_pending_triggers(
             Instant::now(),
         );
         match next {
+            DrainContinueOutcome::Dismiss => {
+                // Always finish the drain, even if the webview disappeared during dismissal.
+                if let Err(err) = emit_trigger_to_generation(
+                    label,
+                    generation,
+                    expected_suspend_epoch,
+                    document_id.as_deref(),
+                    None,
+                ) {
+                    result = Err(err);
+                }
+                batch = Vec::new();
+            }
             DrainContinueOutcome::More {
                 document_id: next_doc,
                 batch: more,
@@ -512,7 +531,7 @@ fn drain_pending_triggers(
                 document_id = next_doc;
                 batch = more;
             }
-            DrainContinueOutcome::Finished | DrainContinueOutcome::Stale => return Ok(()),
+            DrainContinueOutcome::Finished | DrainContinueOutcome::Stale => return result,
         }
     }
 }
@@ -817,6 +836,34 @@ impl crate::tauri_handlers::Handlers {
         trigger_widget_inner(payload, None)
     }
 
+    pub fn dismiss_widget(
+        id: WidgetId,
+        monitor_id: Option<MonitorId>,
+        instance_id: Option<uuid::Uuid>,
+    ) -> Result<()> {
+        let instances = RESOURCES
+            .widgets
+            .read_sync(&id, |_, w| w.instances)
+            .ok_or("Widget not found")?;
+        validate_instance_args(&instances, monitor_id.as_ref(), instance_id.as_ref())?;
+
+        let monitor_id = monitor_id.as_ref().map(|id| id.to_string());
+        let label = WidgetWebviewLabel::new(&id, monitor_id.as_deref(), instance_id.as_ref());
+        let suspend_epoch = WIDGET_MANAGER.current_suspend_epoch();
+        let target = WIDGET_LIFECYCLE.lock().dismiss(&label);
+        if let Some((generation, doc_epoch, document_id)) = target {
+            drain_pending_triggers(
+                &label,
+                generation,
+                doc_epoch,
+                suspend_epoch,
+                document_id,
+                Vec::new(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn trigger_context_menu(
         webview: tauri::WebviewWindow,
         menu: ContextMenu,
@@ -1013,7 +1060,7 @@ mod tests {
             serde_json::Value::String("a\u{2028}b\u{2029}c".into()),
         );
 
-        let scoped = encode_trigger_eval_script("lbl-cal", &payload, Some("doc-42")).unwrap();
+        let scoped = encode_trigger_eval_script("lbl-cal", Some(&payload), Some("doc-42")).unwrap();
         assert!(scoped.contains("globalThis.__SLU_ACTIVE_DOC_ID!==d"));
         assert!(!scoped.contains("__SLU_DISPATCH_TRIGGER"));
         assert!(!scoped.contains("__SLU_SUPPRESS_TAURI_TRIGGER"));
@@ -1026,7 +1073,12 @@ mod tests {
         assert!(scoped.contains("\\u2028"));
         assert!(scoped.contains("\\u2029"));
 
-        let legacy = encode_trigger_eval_script("lbl-cal", &payload, None).unwrap();
+        let dismiss = encode_trigger_eval_script("lbl-cal", None, Some("doc-42")).unwrap();
+        assert!(dismiss.contains("widget::dismissed"));
+        assert!(dismiss.contains("doc-42"));
+        assert!(!dismiss.contains("widget::triggered"));
+
+        let legacy = encode_trigger_eval_script("lbl-cal", Some(&payload), None).unwrap();
         assert!(legacy.ends_with(",null,\"lbl-cal\");"));
     }
 

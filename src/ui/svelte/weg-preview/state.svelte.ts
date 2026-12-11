@@ -52,14 +52,16 @@ Widget.self.onTrigger(({ customArgs }) => {
   const sourceLabel = typeof customArgs?.sourceLabel === "string" ? customArgs.sourceLabel : null;
   const session = typeof customArgs?.previewSession === "number" ? customArgs.previewSession : 0;
   if (sourceLabel) {
+    if (activeSourceLabel !== sourceLabel) releaseActivePreviewHold();
     activeSourceLabel = sourceLabel;
     activePreviewSession = session;
-    emitPreviewHold(sourceLabel, session, true);
+    if (Widget.self.visible) emitPreviewHold(sourceLabel, session, true);
   } else {
     releaseActivePreviewHold();
   }
 });
 Widget.self.onVisibilityChange((visible) => {
+  if (visible && activeSourceLabel) emitPreviewHold(activeSourceLabel, activePreviewSession, true);
   if (visible && fallbackEnabled) previews.start(new Set(hwnds));
   if (!visible) {
     previews.stop();

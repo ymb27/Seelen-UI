@@ -78,6 +78,30 @@
     });
   }
 
+  // during mount (e.g. inside the drag overlay portal) layout may not be
+  // flushed yet, leaving the canvas size at 0; wait for the
+  // ResizeObserver to report the real size before drawing.
+  //
+  // the size is taken in device pixels, so the bitmap matches the pixels the
+  // canvas covers on screen; a size rounded from css pixels gets stretched
+  // (blurred) when the item size or the monitor scale is fractional.
+  $effect(() => {
+    if (!canvas) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry) return;
+      const size = entry.devicePixelContentBoxSize?.[0];
+      if (size) {
+        canvasWidth = size.inlineSize;
+        canvasHeight = size.blockSize;
+      } else {
+        canvasWidth = Math.round(entry.contentRect.width * window.devicePixelRatio);
+        canvasHeight = Math.round(entry.contentRect.height * window.devicePixelRatio);
+      }
+    });
+    observer.observe(canvas, { box: "device-pixel-content-box" });
+    return () => observer.disconnect();
+  });
+
   $effect(() => {
     const target = canvas;
     const executor = renderExec;
@@ -120,8 +144,6 @@
       {:else}
         <canvas
           bind:this={canvas}
-          bind:clientWidth={canvasWidth}
-          bind:clientHeight={canvasHeight}
           class="weg-item-canvas"
         ></canvas>
       {/if}

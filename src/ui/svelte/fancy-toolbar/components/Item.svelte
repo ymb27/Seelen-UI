@@ -102,8 +102,8 @@
     const executor = renderExec;
     if (!self.render || !target || !executor) return;
 
-    const width = canvasClientWidth;
-    const height = canvasClientHeight;
+    const width = Math.floor(canvasClientWidth * window.devicePixelRatio);
+    const height = Math.floor(canvasClientHeight * window.devicePixelRatio);
     const renderScope = scope;
     const isDarkMode = prefersDarkColorScheme.value;
     const frame = requestAnimationFrame(() =>

@@ -486,6 +486,11 @@ Rust files must always declare their items in this order (after the `use` import
 
 Reference: `src/background/windows_api/wpn_service.rs`.
 
+## Rust Types: Option Fields (Serde)
+
+Never add `#[serde(default)]` to `Option<T>` fields: it is redundant, serde already deserializes a missing `Option`
+field as `None`.
+
 ## Rust Types: Tagged Enums (Serde)
 
 Avoid tuple variants for internally tagged enums.
@@ -518,6 +523,13 @@ pub enum Action {
   QA/testers: list those scenarios in the PR description instead of writing a test.
 - Runtime logs can be read directly (no need to ask the user for them): `%LOCALAPPDATA%\com.seelen.seelen-ui\logs\Seelen
   UI.log` (service: `SLU Service.log` in the same folder; previous session in `*.log.bak`).
+
+## Commits on External Contributors' PRs
+
+When maintainers push changes to a PR opened by an external contributor (e.g. review fixes on their branch), each commit
+uses the message `chore(pr): revision N`, where `N` is the revision number on that PR (`revision 1` for the first,
+`revision 2` for the next, and so on). Merge commits (e.g. merging `master` into the PR branch) keep their default
+message.
 
 ## Documentation & Custom Resources
 

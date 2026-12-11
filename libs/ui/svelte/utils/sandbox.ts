@@ -35,14 +35,12 @@ const canvasContexts = new WeakMap<HTMLCanvasElement, RenderingContext>();
 /** Preserve the drawing-state reset expected by plugins without resizing a 2D canvas every draw. */
 export function drawPluginCanvas(
   canvas: HTMLCanvasElement,
-  cssWidth: number,
-  cssHeight: number,
+  width: number,
+  height: number,
   executor: SanboxedEval,
   scope: Record<string, unknown>,
   isDarkMode: boolean,
 ): void {
-  const width = Math.floor(cssWidth * window.devicePixelRatio);
-  const height = Math.floor(cssHeight * window.devicePixelRatio);
   if (width < 1 || height < 1) return;
 
   const computed = getComputedStyle(canvas);

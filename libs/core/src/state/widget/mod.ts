@@ -20,6 +20,7 @@ import { disableAnimationsOnPerformanceMode } from "./performance.ts";
 import { subscribe } from "../../handlers/mod.ts";
 import { WidgetBasics } from "./abstractions/mod.ts";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { cursorPosition } from "@tauri-apps/api/window";
 import { OPTIMISTIC_FRAME } from "./abstractions/3_autosize.ts";
 import { HoverDismissal } from "./hover.ts";
 
@@ -107,17 +108,40 @@ export class Widget extends WidgetBasics {
     const hoverDismissal = new HoverDismissal(
       () => this.rect,
       () => this.hide(),
+      {
+        subscribe: (onMove): Promise<() => void> =>
+          subscribe(SeelenEvent.GlobalMouseMove, ({ payload: [x, y] }) => onMove(x, y)),
+        position: cursorPosition,
+      },
     );
     let focusable = true;
+    let triggerToken = 0;
+    let dismissToken = 0;
 
     this.onVisibilityChange((visible) => {
       if (!visible) hoverDismissal.stop();
     });
 
+    this.preReadyTasks.push(
+      getCurrentWebview()
+        .listen(SeelenEvent.WidgetDismissed, () => {
+          dismissToken++;
+          hoverDismissal.stop();
+          if (this.visible) {
+            this.hide().catch(console.error);
+          }
+        })
+        .then(() => {}),
+    );
+
     let triggerChain = Promise.resolve();
 
     this.onTrigger((payload) => {
       const hover = payload.source === TriggerSource.Hover;
+      // Keep toggle clicks FIFO, but only the latest preview may finish opening.
+      const token = ++triggerToken;
+      const dismissal = dismissToken;
+      hoverDismissal.stop();
       // Only cancel a scheduled idle close when this trigger will open/refresh the popup
       // (a toggle-hide on an already visible popup will hide and reschedule cleanly).
       const trackedOpen = hover || !this.visible;
@@ -127,9 +151,14 @@ export class Widget extends WidgetBasics {
 
       triggerChain = triggerChain
         .then(async () => {
+          let visToken = this.visibilityToken;
+          const isCancelled = (): boolean =>
+            dismissal !== dismissToken || visToken !== this.visibilityToken ||
+            ((hover || !toggleOnTrigger) && token !== triggerToken);
           const { desiredPosition, alignX, alignY, source, anchorRect } = payload;
           const isHover = source === TriggerSource.Hover;
           try {
+            if (isCancelled()) return;
             // Hovering again (e.g. another anchor) updates the popup instead of closing it.
             if (toggleOnTrigger && !isHover && this.visible) {
               await this.hide();
@@ -150,6 +179,7 @@ export class Widget extends WidgetBasics {
                 alignY,
                 monitorPoint,
               );
+              if (isCancelled()) return;
             }
 
             // On Windows `show()` also activates a focusable window: a hovered popup must leave the focus
@@ -157,6 +187,7 @@ export class Widget extends WidgetBasics {
             if (focusable === isHover) {
               focusable = !isHover;
               await this.window.setFocusable(focusable);
+              if (isCancelled()) return;
             }
 
             // After positioning, re-run the autosizer to correct any size discrepancy. The trigger
@@ -167,8 +198,12 @@ export class Widget extends WidgetBasics {
             // here detects the remaining diff and issues a corrective resize + position adjustment.
             if (this.autoSize.enabled) {
               await this.executeAutoSize();
+              if (isCancelled()) return;
             }
-            await this.show();
+            const shown = this.show();
+            visToken = this.visibilityToken;
+            await shown;
+            if (isCancelled()) return;
 
             if (isHover) {
               hoverDismissal.start(anchorRect ?? null);
@@ -180,6 +215,7 @@ export class Widget extends WidgetBasics {
             this.markTriggerCompleted();
             if (trackedOpen) {
               this.endOpeningTrigger();
+              this.scheduleIdleCloseIfHidden();
             }
           }
         })

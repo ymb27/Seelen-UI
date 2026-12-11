@@ -262,6 +262,25 @@ impl PodLifecycleArbiter {
         }
     }
 
+    /// Drop undispatched triggers without starting a pod. During a drain, order the
+    /// dismissal after the in-flight batch but before any later trigger.
+    pub fn dismiss(&mut self, label: &WidgetWebviewLabel) -> Option<(u64, u64, Option<String>)> {
+        let slot = self.slots.get_mut(label)?;
+        slot.pending_triggers.clear();
+        match slot.phase {
+            SlotPhase::Ready => {
+                let generation = slot.active_generation?;
+                slot.phase = SlotPhase::DismissPending;
+                Some((generation, slot.doc_epoch, slot.active_document_id.clone()))
+            }
+            SlotPhase::Draining => {
+                slot.phase = SlotPhase::DismissPending;
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Called after emitting a drained batch: only continues if `(generation, doc_epoch)` is
     /// still the active document in `Draining` phase.
     pub fn continue_or_finish_drain(
@@ -274,10 +293,14 @@ impl PodLifecycleArbiter {
         let Some(slot) = self.slots.get_mut(label) else {
             return DrainContinueOutcome::Stale;
         };
-        if slot.active_generation != Some(generation)
-            || slot.doc_epoch != doc_epoch
-            || slot.phase != SlotPhase::Draining
-        {
+        if slot.active_generation != Some(generation) || slot.doc_epoch != doc_epoch {
+            return DrainContinueOutcome::Stale;
+        }
+        if slot.phase == SlotPhase::DismissPending {
+            slot.phase = SlotPhase::Draining;
+            return DrainContinueOutcome::Dismiss;
+        }
+        if slot.phase != SlotPhase::Draining {
             return DrainContinueOutcome::Stale;
         }
 
@@ -297,43 +320,32 @@ impl PodLifecycleArbiter {
     }
 
     /// Re-queues unsent items from a failed emit back at the front of the queue and exits `Draining`
-    /// into `Ready` (with non-empty `pending_triggers`, forcing the next trigger to `RetryDrain`).
+    /// into `Ready` (with non-empty `pending_triggers`, forcing the next trigger to `Drain`).
     pub fn abort_drain_requeue(
         &mut self,
         label: &WidgetWebviewLabel,
         generation: u64,
         doc_epoch: u64,
         mut unsent: Vec<WidgetTriggerPayload>,
-    ) {
+    ) -> bool {
         let Some(slot) = self.slots.get_mut(label) else {
-            return;
+            return false;
         };
         if slot.active_generation != Some(generation)
             || slot.doc_epoch != doc_epoch
-            || slot.phase != SlotPhase::Draining
+            || !matches!(slot.phase, SlotPhase::Draining | SlotPhase::DismissPending)
         {
-            return;
+            return false;
         }
-        let unsent_count = unsent.len() as u64;
-        slot.emitted_triggers = slot.emitted_triggers.saturating_sub(unsent_count);
+        slot.emitted_triggers = slot.emitted_triggers.saturating_sub(unsent.len() as u64);
+        // A concurrent dismiss supersedes the failed batch. Let the drain deliver it.
+        if slot.phase == SlotPhase::DismissPending {
+            return true;
+        }
         unsent.append(&mut slot.pending_triggers);
         slot.pending_triggers = unsent;
         slot.phase = SlotPhase::Ready;
-    }
-
-    /// Reverts `emitted_triggers` if an immediate `EmitNow` call failed for `(generation, doc_epoch)`.
-    pub fn rollback_failed_emit(
-        &mut self,
-        label: &WidgetWebviewLabel,
-        generation: u64,
-        doc_epoch: u64,
-    ) {
-        if let Some(slot) = self.slots.get_mut(label)
-            && slot.active_generation == Some(generation)
-            && slot.doc_epoch == doc_epoch
-        {
-            slot.emitted_triggers = slot.emitted_triggers.saturating_sub(1);
-        }
+        false
     }
 
     /// Atomic trigger arbitration for an existing active slot under `expected_suspend_epoch`.
@@ -913,6 +925,7 @@ enum SlotPhase {
     Pending,
     Running,
     Draining,
+    DismissPending,
     Ready,
     Closing,
 }
@@ -936,6 +949,7 @@ pub enum ReadyDrainOutcome {
 
 #[derive(Debug)]
 pub enum DrainContinueOutcome {
+    Dismiss,
     Stale,
     More {
         document_id: Option<String>,
@@ -954,13 +968,7 @@ pub enum ExistingTriggerDecision {
 #[derive(Debug)]
 pub enum TriggerDecision {
     RejectedSuspended,
-    EmitNow {
-        generation: u64,
-        doc_epoch: u64,
-        document_id: Option<String>,
-        payload: WidgetTriggerPayload,
-    },
-    RetryDrain {
+    Drain {
         generation: u64,
         doc_epoch: u64,
         document_id: Option<String>,
@@ -1038,29 +1046,21 @@ fn decide_on_slot(
 ) -> TriggerDecision {
     match slot.phase {
         SlotPhase::Ready => {
-            if !slot.pending_triggers.is_empty() {
-                enqueue_trigger(&mut slot.pending_triggers, payload);
-                let batch = std::mem::take(&mut slot.pending_triggers);
-                slot.phase = SlotPhase::Draining;
-                slot.emitted_triggers = slot.emitted_triggers.saturating_add(batch.len() as u64);
-                slot.trigger_grace_until = Some(now + FALLBACK_TRIGGER_CLOSE_GRACE_PERIOD);
-                return TriggerDecision::RetryDrain {
-                    generation,
-                    doc_epoch: slot.doc_epoch,
-                    document_id: slot.active_document_id.clone(),
-                    batch,
-                };
-            }
-            slot.emitted_triggers = slot.emitted_triggers.saturating_add(1);
+            // Claim the drain before releasing the lock so another monitor's dismiss
+            // cannot overtake the first trigger in the gap before webview.eval().
+            enqueue_trigger(&mut slot.pending_triggers, payload);
+            let batch = std::mem::take(&mut slot.pending_triggers);
+            slot.phase = SlotPhase::Draining;
+            slot.emitted_triggers = slot.emitted_triggers.saturating_add(batch.len() as u64);
             slot.trigger_grace_until = Some(now + FALLBACK_TRIGGER_CLOSE_GRACE_PERIOD);
-            TriggerDecision::EmitNow {
+            TriggerDecision::Drain {
                 generation,
                 doc_epoch: slot.doc_epoch,
                 document_id: slot.active_document_id.clone(),
-                payload,
+                batch,
             }
         }
-        SlotPhase::Draining => {
+        SlotPhase::Draining | SlotPhase::DismissPending => {
             enqueue_trigger(&mut slot.pending_triggers, payload);
             TriggerDecision::QueuedWhileDraining
         }
@@ -1129,6 +1129,79 @@ mod tests {
         payload.source = Some(TriggerSource::Hover);
         payload.desired_position = Some(seelen_core::Point { x, y: 40 });
         payload
+    }
+
+    #[test]
+    fn dismiss_cancels_cold_preview_and_orders_reopens_after_active_drain() {
+        let mut arbiter = PodLifecycleArbiter::new();
+        let label = calendar_label();
+        let now = Instant::now();
+        let generation = allocate_pod_generation();
+        assert!(arbiter.dismiss(&label).is_none());
+        assert!(arbiter.slots.is_empty());
+        arbiter.register_pod(&label, generation, None);
+        arbiter.decide_trigger(&label, hover_payload(1), None, 0, now);
+        assert!(arbiter.dismiss(&label).is_none());
+        assert!(matches!(
+            arbiter.begin_ready_drain(&label, generation, Some("doc".into()), now),
+            ReadyDrainOutcome::ReadyImmediately
+        ));
+        let (g, epoch, doc) = arbiter.dismiss(&label).unwrap();
+        assert_eq!((g, doc.as_deref()), (generation, Some("doc")));
+        assert!(matches!(
+            arbiter.continue_or_finish_drain(&label, g, epoch, now),
+            DrainContinueOutcome::Dismiss
+        ));
+        arbiter.decide_trigger(&label, click_payload(2), None, 0, now);
+        assert!(arbiter.dismiss(&label).is_none());
+        arbiter.decide_trigger(&label, click_payload(3), None, 0, now);
+        assert!(matches!(
+            arbiter.continue_or_finish_drain(&label, g, epoch, now),
+            DrainContinueOutcome::Dismiss
+        ));
+        let DrainContinueOutcome::More { batch, .. } =
+            arbiter.continue_or_finish_drain(&label, g, epoch, now)
+        else {
+            panic!("expected reopen")
+        };
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].desired_position.as_ref().unwrap().x, 3);
+        assert_eq!(arbiter.slots[&label].emitted_triggers, 1);
+        assert!(arbiter.dismiss(&label).is_none());
+        assert!(arbiter.abort_drain_requeue(&label, g, epoch, batch));
+        assert!(matches!(
+            arbiter.continue_or_finish_drain(&label, g, epoch, now),
+            DrainContinueOutcome::Dismiss
+        ));
+        assert!(matches!(
+            arbiter.continue_or_finish_drain(&label, g, epoch, now),
+            DrainContinueOutcome::Finished
+        ));
+        assert_eq!(arbiter.slots[&label].emitted_triggers, 0);
+    }
+
+    #[test]
+    fn another_monitor_cannot_dismiss_a_ready_preview_before_its_claimed_trigger() {
+        let mut arbiter = PodLifecycleArbiter::new();
+        let label = calendar_label();
+        let now = Instant::now();
+        let g = allocate_pod_generation();
+        arbiter.register_pod(&label, g, None);
+        arbiter.begin_ready_drain(&label, g, None, now);
+        let TriggerDecision::Drain { doc_epoch, .. } =
+            arbiter.decide_trigger(&label, hover_payload(10), None, 0, now)
+        else {
+            panic!("expected ready trigger")
+        };
+        assert!(arbiter.dismiss(&label).is_none());
+        assert!(matches!(
+            arbiter.continue_or_finish_drain(&label, g, doc_epoch, now),
+            DrainContinueOutcome::Dismiss
+        ));
+        assert!(matches!(
+            arbiter.continue_or_finish_drain(&label, g, doc_epoch, now),
+            DrainContinueOutcome::Finished
+        ));
     }
 
     #[test]
@@ -1229,12 +1302,18 @@ mod tests {
             arbiter.begin_ready_drain(&label, g1, Some("doc-b".to_string()), t0),
             ReadyDrainOutcome::ReadyImmediately
         ));
+        let ExistingTriggerDecision::Decided(TriggerDecision::Drain {
+            document_id,
+            doc_epoch,
+            ..
+        }) = arbiter.decide_trigger_if_existing(&label, click_payload(12), None, 0, t0)
+        else {
+            panic!("expected ready trigger")
+        };
+        assert_eq!(document_id.as_deref(), Some("doc-b"));
         assert!(matches!(
-            arbiter.decide_trigger_if_existing(&label, click_payload(12), None, 0, t0),
-            ExistingTriggerDecision::Decided(TriggerDecision::EmitNow {
-                document_id: Some(ref d),
-                ..
-            }) if d == "doc-b"
+            arbiter.continue_or_finish_drain(&label, g1, doc_epoch, t0),
+            DrainContinueOutcome::Finished
         ));
 
         // Atomic early-Ready consumer sees doc-B already moved slot out of Running / advanced doc_epoch:
@@ -1512,7 +1591,7 @@ mod tests {
         arbiter.abort_drain_requeue(&label, g1, doc_epoch, unsent);
 
         match arbiter.decide_trigger_if_existing(&label, click_payload(40), None, 0, t0) {
-            ExistingTriggerDecision::Decided(TriggerDecision::RetryDrain {
+            ExistingTriggerDecision::Decided(TriggerDecision::Drain {
                 generation,
                 doc_epoch: retry_epoch,
                 batch,
@@ -1529,7 +1608,7 @@ mod tests {
                     DrainContinueOutcome::Finished
                 ));
             }
-            other => panic!("expected RetryDrain [20, 30, 40], got {other:?}"),
+            other => panic!("expected Drain [20, 30, 40], got {other:?}"),
         }
     }
 
