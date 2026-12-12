@@ -10,7 +10,7 @@ use std::{
 use seelen_core::{
     handlers::SeelenEvent,
     system_state::{
-        FocusedApp, UserAppWindow, UserAppWindowColors, UserAppWindowPreview,
+        FocusedApp, PowerMode, UserAppWindow, UserAppWindowColors, UserAppWindowPreview,
         UserAppWindowPreviewDelta, WindowIdentity,
     },
 };
@@ -19,7 +19,10 @@ use crate::{
     app::emit_to_webviews,
     error::Result,
     platform::window::Window,
-    system_modules::app_previews::{AppPreviewsManager, PreviewsEvent},
+    system_modules::{
+        app_previews::{AppPreviewsManager, PreviewsEvent},
+        power::{PowerEvent, PowerManager},
+    },
     widgets::{
         permissions::{WidgetPerm, request_widget_permission},
         webview::native_window,
@@ -60,6 +63,20 @@ fn get_manager() -> &'static UserAppsManager {
                 SeelenEvent::UserAppWindowsChanged,
                 UserAppsManager::instance().interactable_windows.to_vec(),
             );
+        });
+
+        // A game can finish switching to fullscreen after its last window event.
+        // Game Mode is a cue to recheck the foreground window, including untracked games.
+        PowerManager::subscribe(|event| {
+            if let PowerEvent::ModeChanged {
+                mode: PowerMode::GameMode,
+            } = event
+            {
+                let focused = UserAppsManager::instance().focused_app();
+                if focused.is_fullscreened && Window::from(focused.id.handle).is_focused() {
+                    emit_to_webviews(SeelenEvent::GlobalFocusChanged, focused);
+                }
+            }
         });
 
         AppPreviewsManager::subscribe(|event| match event {

@@ -126,27 +126,30 @@ fn log_event(event: WindowEvent, origin: Window) {
     println!("{event_value:?} | {origin:?}");
 }
 
+fn refreshes_focused_app(event: WindowEvent) -> bool {
+    // Games can re-show the same foreground window with fullscreen styles
+    // without another foreground or location change.
+    matches!(
+        event,
+        WindowEvent::Foregrounded
+            | WindowEvent::Shown
+            | WindowEvent::Uncloaked
+            | WindowEvent::StateChanged
+            | WindowEvent::Unminimized
+            | WindowEvent::ForegroundRectChanged
+            | WindowEvent::RectChanged
+            | WindowEvent::TitleChanged
+            | WindowEvent::MoveSizeStarted
+            | WindowEvent::MoveSizeEnded
+    )
+}
+
 fn legacy_process_event(event: WindowEvent, origin: Window) {
-    // log_event(event, origin);
-
-    // TODO: optimize this, update independent fields instead of the whole struct
-    {
-        let shoup_update_focused = matches!(
-            event,
-            WindowEvent::Foregrounded
-                | WindowEvent::ForegroundRectChanged
-                | WindowEvent::RectChanged
-                | WindowEvent::TitleChanged
-                | WindowEvent::MoveSizeStarted
-                | WindowEvent::MoveSizeEnded
+    if refreshes_focused_app(event) && origin.is_focused() {
+        emit_to_webviews(
+            SeelenEvent::GlobalFocusChanged,
+            origin.focused_app_snapshot(),
         );
-
-        if shoup_update_focused && origin.is_focused() {
-            emit_to_webviews(
-                SeelenEvent::GlobalFocusChanged,
-                origin.focused_app_snapshot(),
-            );
-        }
     }
 }
 
@@ -200,4 +203,24 @@ fn init_zombie_window_killer() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_transition_refreshes_focus_without_reactivation() {
+        for event in [
+            WinEvent::ObjectShow,
+            WinEvent::ObjectUncloaked,
+            WinEvent::ObjectStateChange,
+            WinEvent::SystemMinimizeEnd,
+        ] {
+            assert!(event.to_window_event().is_some_and(refreshes_focused_app));
+        }
+        for event in [WinEvent::ObjectHide, WinEvent::ObjectDestroy] {
+            assert!(!event.to_window_event().is_some_and(refreshes_focused_app));
+        }
+    }
 }

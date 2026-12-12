@@ -1496,6 +1496,25 @@ mod tests {
     }
 
     #[test]
+    fn zoomed_borderless_game_becomes_fullscreen_without_a_focus_change() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 3440,
+            bottom: 1440,
+        };
+        let mut game = FullscreenCheck {
+            monitor_rect: monitor,
+            is_zoomed: true,
+            is_shell_fullscreen_busy: true,
+            ..check(RECT { top: 34, ..monitor })
+        };
+        assert!(!game.is_fullscreen());
+        game.window_rect = monitor;
+        assert!(game.is_fullscreen());
+    }
+
+    #[test]
     fn borderless_fullscreen_window_is_detected() {
         assert!(check(MONITOR).is_fullscreen());
         // 1px tolerance for Chromium/Electron focus loss
