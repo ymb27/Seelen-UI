@@ -175,6 +175,10 @@ class SettingsState {
     return settings.delayToShow;
   }
 
+  get showOnShellFocus(): boolean {
+    return settings.showOnShellFocus;
+  }
+
   get widgetRect() {
     return widgetRect;
   }

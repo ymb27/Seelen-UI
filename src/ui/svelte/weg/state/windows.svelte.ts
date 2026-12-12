@@ -5,6 +5,7 @@ import {
   isShellBarOverlapped,
   isStartMenuFocused,
   selectMonitorActiveWindows,
+  shouldRevealOnShellFocus,
 } from "libs/ui/svelte/utils/shellBarVisibility.ts";
 import { settingsState } from "./settings.svelte.ts";
 import { debounce } from "lodash";
@@ -56,7 +57,8 @@ const _isThisWebviewFocused = $derived(
     (focused.value?.id === selfWinId.value || focused.value?.ownerId === selfWinId.value),
 );
 
-const _focusedIsAppsMenu = $derived(isStartMenuFocused(focused.value, widgetStatuses.value));
+const _revealOnShellFocus = $derived(shouldRevealOnShellFocus(settingsState.hideMode, settingsState.showOnShellFocus));
+const _focusedIsAppsMenu = $derived(_revealOnShellFocus && isStartMenuFocused(focused.value, widgetStatuses.value));
 
 const _isMonitorFullscreen = $derived(
   isMonitorFullscreen(_topInteractableWindow, focused.value, widget.decoded.monitorId),
@@ -72,6 +74,7 @@ const _currentMonitorMaximizedColors = $derived.by((): UserAppWindowColors | nul
 
 const _isDockOverlapped = $derived(
   isShellBarOverlapped({
+    showOnShellFocus: _revealOnShellFocus,
     barRect: settingsState.widgetRect.hitboxRect,
     monitorId: widget.decoded.monitorId,
     focused: focused.value,

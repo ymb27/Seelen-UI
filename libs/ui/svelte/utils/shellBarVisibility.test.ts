@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Rect, VirtualDesktops } from "@seelen-ui/lib/types";
+import { HideMode, type Rect, type VirtualDesktops } from "@seelen-ui/lib/types";
 import {
   isMonitorFullscreen,
   isShellBarOverlapped,
   isStartMenuFocused,
   selectMonitorActiveWindows,
+  shouldRevealOnShellFocus,
   shouldShowShellBar,
 } from "./shellBarVisibility.ts";
 
@@ -197,6 +198,40 @@ test("isShellBarOverlapped reveals on desktop, Start Menu, empty focus, or self-
       }),
       false,
     );
+  }
+});
+
+test("shell focus can keep overlapping bars hidden without counting the desktop as a window", () => {
+  assert.equal(shouldRevealOnShellFocus(HideMode.Never, false), true);
+  assert.equal(shouldRevealOnShellFocus(HideMode.Always, false), true);
+  assert.equal(shouldRevealOnShellFocus(HideMode.OnOverlap, true), true);
+  assert.equal(shouldRevealOnShellFocus(HideMode.OnOverlap, false), false);
+  const app = { id: "app", monitor: "monitor-a", isIconic: false, rect: DOCK_RECT };
+  const desktop = {
+    id: "desktop",
+    ownerId: "0_0_0",
+    class: "Progman",
+    exe: "explorer.exe",
+    monitor: "monitor-a",
+    rect: DOCK_RECT,
+  };
+  for (const focused of [
+    desktop,
+    { ...desktop, class: "", exe: "SearchHost.exe" },
+    { ...desktop, id: "100_1_1", class: "" },
+    null,
+  ]) {
+    const input = {
+      focused,
+      barRect: DOCK_RECT,
+      monitorId: "monitor-a",
+      virtualDesktops: makeDesktops(["app"]),
+      widgetStatuses: APPS_MENU_STATUS,
+      interactables: [app],
+    };
+    assert.equal(isShellBarOverlapped(input), false);
+    assert.equal(isShellBarOverlapped({ ...input, showOnShellFocus: false }), true);
+    assert.equal(isShellBarOverlapped({ ...input, showOnShellFocus: false, interactables: [] }), false);
   }
 });
 

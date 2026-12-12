@@ -1,4 +1,11 @@
-import type { FocusedApp, Rect, UserAppWindow, VirtualDesktops, WidgetDebugInfo } from "@seelen-ui/lib/types";
+import {
+  type FocusedApp,
+  HideMode,
+  type Rect,
+  type UserAppWindow,
+  type VirtualDesktops,
+  type WidgetDebugInfo,
+} from "@seelen-ui/lib/types";
 import { windowsOnActiveWorkspaces } from "./workspaceFilter.ts";
 
 const START_MENU_EXES = new Set([
@@ -88,7 +95,13 @@ export function selectMonitorActiveWindows<
   return selectActiveWindows(interactables, virtualDesktops).filter((w) => w.monitor === monitorId);
 }
 
+/** The shell-focus setting is only configurable in overlap mode. */
+export function shouldRevealOnShellFocus(hideMode: HideMode, showOnShellFocus: boolean): boolean {
+  return hideMode !== HideMode.OnOverlap || showOnShellFocus;
+}
+
 export interface ShellBarOverlapInput {
+  showOnShellFocus?: boolean;
   barRect: Rect;
   monitorId: string | null | undefined;
   focused:
@@ -104,14 +117,15 @@ export interface ShellBarOverlapInput {
 /**
  * Determines whether a shell bar (Dock or Toolbar) on `monitorId` is overlapped by an active window.
  *
- * - Keeps the bar visible when focus is on the desktop, Start Menu / Search, or this bar (and its
- *   owned menus).
+ * - Honors the shell-focus preference for desktop and Start Menu / Search. The bar and its
+ *   owned menus always keep it visible.
  * - Handles owned modal dialogs (`ownerId` tracked in `interactables`) and untracked non-shell
  *   foreground windows (e.g. elevated apps) without falsely dropping overlap.
  * - Filters tracked candidates to the active workspace on this monitor.
  */
 export function isShellBarOverlapped(input: ShellBarOverlapInput): boolean {
   const {
+    showOnShellFocus = true,
     barRect,
     monitorId,
     focused,
@@ -121,12 +135,14 @@ export function isShellBarOverlapped(input: ShellBarOverlapInput): boolean {
     selfWindowId,
   } = input;
 
-  if (!isPositiveRect(barRect) || !monitorId || !focused) {
+  if (!isPositiveRect(barRect) || !monitorId) {
     return false;
   }
 
-  if (isStartMenuFocused(focused, widgetStatuses)) {
-    return false;
+  const overlapsActiveWindow = () =>
+    selectActiveWindows(interactables, virtualDesktops).some((w) => rectsOverlap(barRect, w.rect));
+  if (!focused || isStartMenuFocused(focused, widgetStatuses)) {
+    return !showOnShellFocus && overlapsActiveWindow();
   }
 
   if (selfWindowId && (focused.id === selfWindowId || focused.ownerId === selfWindowId)) {
@@ -141,7 +157,7 @@ export function isShellBarOverlapped(input: ShellBarOverlapInput): boolean {
   const focusedTracked = focusedDirectTracked || focusedOwnerTracked;
 
   if (!focusedTracked && isDesktopOrEmptyFocus(focused)) {
-    return false;
+    return !showOnShellFocus && overlapsActiveWindow();
   }
 
   // Overlap uses physical geometry across all active-workspace windows on any monitor so windows

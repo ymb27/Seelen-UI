@@ -5,6 +5,7 @@ import {
   isShellBarOverlapped,
   isStartMenuFocused,
   selectMonitorActiveWindows,
+  shouldRevealOnShellFocus,
 } from "libs/ui/svelte/utils/shellBarVisibility.ts";
 import { settingsState } from "./settings.svelte.ts";
 import { focused, interactables, virtualDesktops, widgetStatuses, windowsColors } from "./getters.svelte.ts";
@@ -22,7 +23,8 @@ const _topInteractableWindow = $derived(
     .toSorted((a, b) => b.lastForegroundAt - a.lastForegroundAt)[0],
 );
 
-const _focusedIsAppsMenu = $derived(isStartMenuFocused(focused.value, widgetStatuses.value));
+const _revealOnShellFocus = $derived(shouldRevealOnShellFocus(settingsState.hideMode, settingsState.showOnShellFocus));
+const _focusedIsAppsMenu = $derived(_revealOnShellFocus && isStartMenuFocused(focused.value, widgetStatuses.value));
 
 const _isMonitorFullscreen = $derived(
   isMonitorFullscreen(_topInteractableWindow, focused.value, widget.decoded.monitorId),
@@ -34,6 +36,7 @@ const _thereIsMaximizedOnBg = $derived(
 
 const _isTbOverlapped = $derived(
   isShellBarOverlapped({
+    showOnShellFocus: _revealOnShellFocus,
     barRect: settingsState.widgetRect,
     monitorId: widget.decoded.monitorId,
     focused: focused.value,
