@@ -98,4 +98,8 @@ impl crate::tauri_handlers::Handlers {
 
         Ok(count)
     }
+
+    pub fn weg_restore_previous_focus(webview: tauri::WebviewWindow) -> Result<()> {
+        super::cli::restore_previous_focus_for_webview(&webview)
+    }
 }

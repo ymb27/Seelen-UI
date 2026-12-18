@@ -285,6 +285,8 @@ pub enum WegCommand {
         /// Which index should be started on weg.
         index: usize,
     },
+    /// Toggle visibility of the dock on the active monitor.
+    ToggleVisibility,
 }
 
 // ===== WindowManager =====

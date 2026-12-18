@@ -60,7 +60,7 @@ $effect.root(() => {
         break;
     }
 
-    if (_isDraggingItem || windowsState.focusedIsAppsMenu) {
+    if (_isDraggingItem || windowsState.revealedByShellFocus) {
       hidden = false;
       flush = true;
     }

@@ -7,6 +7,11 @@ instances: ReplicaByMonitor
 loader: Internal
 preset: Overlay
 shortcuts:
+  - id: weg-toggle-visibility
+    command: ["weg", "toggle-visibility"]
+    label: !extend i18n/shortcuts/weg-toggle-visibility.yml
+    defaultKeys: ["Win"]
+    readonly: true
   - id: weg-launch-0
     command: ["weg", "foreground-or-run-app", "0"]
     label: !extend i18n/shortcuts/weg-launch-0.yml

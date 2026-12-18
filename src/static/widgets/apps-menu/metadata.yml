@@ -24,6 +24,5 @@ shortcuts:
   - id: apps-menu-toggle
     command: ["widget", "trigger", "${self.id}"]
     label: !extend i18n/shortcuts/apps-menu-toggle.yml
-    defaultKeys: ["Win"]
-    readonly: true
-    system: true
+    defaultKeys: []
+    readonly: false

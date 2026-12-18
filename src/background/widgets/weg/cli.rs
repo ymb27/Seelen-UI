@@ -1,20 +1,35 @@
+use std::sync::LazyLock;
+
 pub use slu_ipc::commands::WegCli;
 use slu_ipc::commands::WegCommand;
 
 use seelen_core::{
-    state::{WegItem, WegItemData},
-    system_state::UserAppWindow,
+    resource::WidgetId,
+    state::{WegItem, WegItemData, WidgetTriggerPayload},
+    system_state::{MonitorId, UserAppWindow, WindowHandle, WindowIdentity},
 };
+use tauri::Manager;
 
 use crate::{
+    app::get_app_handle,
     error::Result,
     platform::{
+        cursor,
+        monitor::Monitor,
         shell,
         window::{Window, WindowState},
     },
-    state::WEG_ITEMS_MANAGER,
-    system_modules::apps::UserAppsManager,
+    state::{FULL_STATE, WEG_ITEMS_MANAGER},
+    system_modules::{apps::UserAppsManager, monitors::MonitorManager},
+    tauri_handlers::Handlers,
+    utils::lock_free::TracedMutex,
+    widgets::webview::{self, WidgetWebviewLabel},
 };
+
+/// Foreground window remembered right before revealing the dock via shortcut so dismissing the dock
+/// can hand focus back cleanly without altering maximized/fullscreen window states.
+static PREVIOUS_FOREGROUND: LazyLock<TracedMutex<Option<WindowIdentity>>> =
+    LazyLock::new(|| TracedMutex::new(None));
 
 /// Mirrors `getWindowsForItem` from the frontend (`src/ui/svelte/weg/state/dockItems.ts`).
 ///
@@ -209,76 +224,210 @@ fn get_windows_for_item<'a>(
         .collect()
 }
 
-pub fn process(cmd: WegCli) -> Result<()> {
-    #[allow(irrefutable_let_patterns)]
-    if let WegCommand::ForegroundOrRunApp { index } = cmd.subcommand {
-        let weg_items = WEG_ITEMS_MANAGER.get();
-
-        let all_items: Vec<&WegItemData> = weg_items
-            .left
-            .iter()
-            .chain(weg_items.center.iter())
-            .chain(weg_items.right.iter())
-            .filter_map(|item| match item {
-                WegItem::AppOrFile(data) => Some(data),
-                _ => None,
-            })
-            .collect();
-
-        if all_items.len() <= index {
-            return Ok(());
+fn pick_toggle_monitor<F>(
+    cursor_monitor: Option<&MonitorId>,
+    foreground_monitor: Option<&MonitorId>,
+    primary_monitor: Option<&MonitorId>,
+    connected_monitors: &[MonitorId],
+    is_enabled_on: F,
+) -> Option<MonitorId>
+where
+    F: Fn(&MonitorId) -> bool,
+{
+    for candidate in [cursor_monitor, foreground_monitor, primary_monitor]
+        .into_iter()
+        .flatten()
+    {
+        if is_enabled_on(candidate) {
+            return Some(candidate.clone());
         }
+    }
+    connected_monitors
+        .iter()
+        .find(|id| is_enabled_on(id))
+        .cloned()
+}
 
-        let inner_data = all_items[index];
+fn is_window_owned_by(win: &Window, target_hwnd: WindowHandle) -> bool {
+    win.handle() == target_hwnd
+        || win
+            .owner()
+            .is_some_and(|owner| owner.handle() == target_hwnd)
+}
 
-        let interactables = UserAppsManager::instance().interactable_windows.to_vec();
-        let windows = get_windows_for_item(inner_data, &interactables, &all_items);
+fn weg_webview_hwnd(monitor_id: &MonitorId) -> Option<WindowHandle> {
+    let label =
+        WidgetWebviewLabel::new(&WidgetId::known_weg(), Some(&monitor_id.to_string()), None);
+    get_app_handle()
+        .get_webview_window(&label.raw)
+        .and_then(|webview| webview::native_window(&webview).ok())
+        .map(|win| win.handle())
+}
 
-        if windows.is_empty() {
-            let command = inner_data
-                .relaunch
-                .as_ref()
-                .map(|r| r.command.clone())
-                .unwrap_or_else(|| {
-                    let is_shortcut = inner_data
-                        .path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
-                    if is_shortcut {
-                        inner_data.path.to_string_lossy().to_string()
-                    } else if inner_data.path.as_os_str().is_empty() {
-                        inner_data
-                            .umid
-                            .as_deref()
-                            .map(|u| format!("shell:AppsFolder\\{u}"))
-                            .unwrap_or_default()
-                    } else {
-                        inner_data.path.to_string_lossy().to_string()
-                    }
-                });
-            let args = inner_data
-                .relaunch
-                .as_ref()
-                .and_then(|r| r.args.as_ref())
-                .map(|a| a.to_string());
-            let working_dir = inner_data
-                .relaunch
-                .as_ref()
-                .and_then(|r| r.working_dir.clone());
-            shell::execute(&command, args.as_deref(), working_dir.as_deref(), false)?;
-        } else {
-            let focused = windows
+fn is_any_weg_window(win: &Window, connected_monitors: &[MonitorId]) -> bool {
+    connected_monitors
+        .iter()
+        .filter_map(weg_webview_hwnd)
+        .any(|hwnd| is_window_owned_by(win, hwnd))
+}
+
+fn restore_previous_focus(dock_hwnd: WindowHandle) -> Result<()> {
+    let fg = Window::get_foregrounded();
+    if !fg.is_window() || !is_window_owned_by(&fg, dock_hwnd) {
+        return Ok(());
+    }
+
+    let previous = PREVIOUS_FOREGROUND.lock().take();
+    if let Some(prev_id) = previous
+        && let Ok(prev_win) = Window::try_from(&prev_id)
+        && prev_win.handle() != dock_hwnd
+        && prev_win.is_window()
+        && prev_win.is_visible()
+        && !prev_win.is_minimized()
+        && !prev_win.is_cloaked()
+        && prev_win.focus().is_ok()
+    {
+        return Ok(());
+    }
+
+    // Fallback: move focus to the desktop shell so `isSelfFocused` does not keep the dock open
+    // when the previously focused window was closed or minimized.
+    if let Ok(windows) = Window::enumerate()
+        && let Some(desktop) = windows
+            .into_iter()
+            .find(|w| w.is_desktop() && w.is_window())
+    {
+        let _ = desktop.focus();
+    }
+    Ok(())
+}
+
+pub fn restore_previous_focus_for_webview(webview: &tauri::WebviewWindow) -> Result<()> {
+    let dock_hwnd = webview::native_window(webview)?.handle();
+    restore_previous_focus(dock_hwnd)
+}
+
+fn toggle_visibility() -> Result<()> {
+    let state = FULL_STATE.load();
+    let weg_id = WidgetId::known_weg();
+    if !state.is_widget_enabled(&weg_id) {
+        return Ok(());
+    }
+
+    let connected_monitors = MonitorManager::instance().get_cached_ids();
+    let cursor_monitor = cursor::position()
+        .ok()
+        .and_then(|pos| Monitor::at_point(&pos).stable_id().ok());
+    let fg = Window::get_foregrounded();
+    let fg_monitor = fg.is_window().then(|| fg.monitor_id());
+    let primary_monitor = Monitor::primary().stable_id().ok();
+
+    let Some(target_monitor) = pick_toggle_monitor(
+        cursor_monitor.as_ref(),
+        fg_monitor.as_ref(),
+        primary_monitor.as_ref(),
+        &connected_monitors,
+        |id| connected_monitors.contains(id) && state.is_widget_enable_on_monitor(&weg_id, id),
+    ) else {
+        return Ok(());
+    };
+
+    let dock_hwnd = weg_webview_hwnd(&target_monitor);
+    let mut payload = WidgetTriggerPayload::new(weg_id);
+    payload.monitor_id = Some(target_monitor);
+
+    if let Some(hwnd) = dock_hwnd
+        && fg.is_window()
+        && is_window_owned_by(&fg, hwnd)
+    {
+        payload.add_custom_arg("action", serde_json::json!("hide"));
+        Handlers::trigger_widget(payload)?;
+        let _ = restore_previous_focus(hwnd);
+        return Ok(());
+    }
+
+    if fg.is_window() && !is_any_weg_window(&fg, &connected_monitors) {
+        PREVIOUS_FOREGROUND.lock().replace(fg.id());
+    }
+
+    payload.add_custom_arg("action", serde_json::json!("toggle"));
+    Handlers::trigger_widget(payload)
+}
+
+pub fn process(cmd: WegCli) -> Result<()> {
+    match cmd.subcommand {
+        WegCommand::ForegroundOrRunApp { index } => {
+            let weg_items = WEG_ITEMS_MANAGER.get();
+
+            let all_items: Vec<&WegItemData> = weg_items
+                .left
                 .iter()
-                .find(|w| Window::from(w.id.handle).is_focused());
-            if let Some(w) = focused {
-                Window::from(w.id.handle).set_state_async(WindowState::Minimized)?;
-            } else if let Some(w) = windows.first() {
-                let window = Window::from(w.id.handle);
-                if window.is_window() {
-                    window.unminimize()?;
-                    window.focus()?;
+                .chain(weg_items.center.iter())
+                .chain(weg_items.right.iter())
+                .filter_map(|item| match item {
+                    WegItem::AppOrFile(data) => Some(data),
+                    _ => None,
+                })
+                .collect();
+
+            if all_items.len() <= index {
+                return Ok(());
+            }
+
+            let inner_data = all_items[index];
+
+            let interactables = UserAppsManager::instance().interactable_windows.to_vec();
+            let windows = get_windows_for_item(inner_data, &interactables, &all_items);
+
+            if windows.is_empty() {
+                let command = inner_data
+                    .relaunch
+                    .as_ref()
+                    .map(|r| r.command.clone())
+                    .unwrap_or_else(|| {
+                        let is_shortcut = inner_data
+                            .path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+                        if is_shortcut {
+                            inner_data.path.to_string_lossy().to_string()
+                        } else if inner_data.path.as_os_str().is_empty() {
+                            inner_data
+                                .umid
+                                .as_deref()
+                                .map(|u| format!("shell:AppsFolder\\{u}"))
+                                .unwrap_or_default()
+                        } else {
+                            inner_data.path.to_string_lossy().to_string()
+                        }
+                    });
+                let args = inner_data
+                    .relaunch
+                    .as_ref()
+                    .and_then(|r| r.args.as_ref())
+                    .map(|a| a.to_string());
+                let working_dir = inner_data
+                    .relaunch
+                    .as_ref()
+                    .and_then(|r| r.working_dir.clone());
+                shell::execute(&command, args.as_deref(), working_dir.as_deref(), false)?;
+            } else {
+                let focused = windows
+                    .iter()
+                    .find(|w| Window::from(w.id.handle).is_focused());
+                if let Some(w) = focused {
+                    Window::from(w.id.handle).set_state_async(WindowState::Minimized)?;
+                } else if let Some(w) = windows.first() {
+                    let window = Window::from(w.id.handle);
+                    if window.is_window() {
+                        window.unminimize()?;
+                        window.focus()?;
+                    }
                 }
             }
+        }
+        WegCommand::ToggleVisibility => {
+            toggle_visibility()?;
         }
     }
     Ok(())
@@ -473,5 +622,50 @@ mod tests {
                 vec![22]
             );
         }
+    }
+
+    #[test]
+    fn pick_toggle_monitor_prefers_cursor_then_foreground_then_primary_then_connected() {
+        let mon_a = MonitorId("mon-a".to_string());
+        let mon_b = MonitorId("mon-b".to_string());
+        let mon_c = MonitorId("mon-c".to_string());
+        let connected = [mon_a.clone(), mon_b.clone(), mon_c.clone()];
+
+        assert_eq!(
+            pick_toggle_monitor(Some(&mon_b), Some(&mon_a), Some(&mon_c), &connected, |_| {
+                true
+            }),
+            Some(mon_b.clone())
+        );
+        assert_eq!(
+            pick_toggle_monitor(
+                Some(&mon_b),
+                Some(&mon_a),
+                Some(&mon_c),
+                &connected,
+                |id| id != &mon_b
+            ),
+            Some(mon_a.clone())
+        );
+        assert_eq!(
+            pick_toggle_monitor(
+                Some(&mon_b),
+                Some(&mon_a),
+                Some(&mon_c),
+                &connected,
+                |id| id == &mon_c
+            ),
+            Some(mon_c.clone())
+        );
+        assert_eq!(
+            pick_toggle_monitor(None, None, None, &connected, |id| id == &mon_b),
+            Some(mon_b.clone())
+        );
+        assert_eq!(
+            pick_toggle_monitor(Some(&mon_a), Some(&mon_b), Some(&mon_c), &connected, |_| {
+                false
+            }),
+            None
+        );
     }
 }

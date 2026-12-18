@@ -9,7 +9,7 @@
   import { settingsState } from "./state/settings.svelte.ts";
 
   const showWidget = $derived(
-    shouldShowShellBar(windowsState.isMonitorFullscreen, windowsState.focusedIsAppsMenu),
+    shouldShowShellBar(windowsState.isMonitorFullscreen, windowsState.revealedByShellFocus),
   );
   const setWidgetVisibility = debounce(async (value: boolean) => {
     if (value) {
@@ -25,7 +25,7 @@
   $effect(() => {
     if (settingsState.isReady) {
       setWidgetVisibility(showWidget);
-      if (showWidget && windowsState.focusedIsAppsMenu) {
+      if (showWidget && windowsState.revealedByShellFocus) {
         setWidgetVisibility.flush();
       }
     }

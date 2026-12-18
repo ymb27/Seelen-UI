@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HideMode, type Rect, type VirtualDesktops } from "@seelen-ui/lib/types";
 import {
+  isDockFocusedOnMonitor,
   isMonitorFullscreen,
   isShellBarOverlapped,
   isStartMenuFocused,
@@ -97,6 +98,28 @@ test("isStartMenuFocused matches @seelen/apps-menu directly and via owned window
     ),
     false,
   );
+});
+
+test("Dock focus reveals the fullscreen toolbar only on its monitor until focus returns to the game", () => {
+  const dock = { widgetId: "@seelen/weg", monitorId: "monitor-a", webviewWindowId: "400_1_1" };
+  const focused = { id: "400_1_1", ownerId: "0_0_0" };
+  const game = { id: "500_1_1", ownerId: "0_0_0" };
+
+  assert.equal(shouldShowShellBar(true, isDockFocusedOnMonitor(focused, [dock], "monitor-a")), true);
+  assert.equal(shouldShowShellBar(true, isDockFocusedOnMonitor(focused, [dock], "monitor-b")), false);
+  assert.equal(shouldShowShellBar(true, isDockFocusedOnMonitor(game, [dock], "monitor-a")), false);
+  assert.equal(isDockFocusedOnMonitor({ ...game, ownerId: focused.id }, [dock], "monitor-a"), true);
+  assert.equal(isStartMenuFocused({ ...focused, exe: "seelen-ui.exe" }, [dock]), false);
+});
+
+test("unrelated widgets and missing Dock handles cannot reveal the toolbar", () => {
+  const focused = { id: "400_1_1", ownerId: "0_0_0" };
+  const preview = { widgetId: "@seelen/weg-preview", monitorId: "monitor-a", webviewWindowId: focused.id };
+  assert.equal(isDockFocusedOnMonitor(focused, [preview], "monitor-a"), false);
+  for (const webviewWindowId of [null, "0_0_0"]) {
+    const dock = { ...preview, widgetId: "@seelen/weg", webviewWindowId };
+    assert.equal(isDockFocusedOnMonitor(focused, [dock], "monitor-a"), false);
+  }
 });
 
 test("isMonitorFullscreen detects both interactable and non-interactable focused fullscreen games", () => {

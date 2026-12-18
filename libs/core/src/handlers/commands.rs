@@ -597,6 +597,10 @@ slu_commands_declaration! {
         @webview()
         @fallible()
         weg_import_pinned_taskbar_items() -> usize,
+    WegRestorePreviousFocus =
+        @webview()
+        @fallible()
+        weg_restore_previous_focus(),
     GetAppJumpList =
         @fallible()
         get_app_jump_list(

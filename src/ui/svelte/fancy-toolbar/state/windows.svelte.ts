@@ -1,6 +1,7 @@
 import { Widget } from "@seelen-ui/lib";
 import { FancyToolbarSide, type UserAppWindowColors } from "@seelen-ui/lib/types";
 import {
+  isDockFocusedOnMonitor,
   isMonitorFullscreen,
   isShellBarOverlapped,
   isStartMenuFocused,
@@ -24,7 +25,11 @@ const _topInteractableWindow = $derived(
 );
 
 const _revealOnShellFocus = $derived(shouldRevealOnShellFocus(settingsState.hideMode, settingsState.showOnShellFocus));
-const _focusedIsAppsMenu = $derived(_revealOnShellFocus && isStartMenuFocused(focused.value, widgetStatuses.value));
+const _revealedByShellFocus = $derived(
+  _revealOnShellFocus &&
+    (isStartMenuFocused(focused.value, widgetStatuses.value) ||
+      isDockFocusedOnMonitor(focused.value, widgetStatuses.value, widget.decoded.monitorId)),
+);
 
 const _isMonitorFullscreen = $derived(
   isMonitorFullscreen(_topInteractableWindow, focused.value, widget.decoded.monitorId),
@@ -60,8 +65,8 @@ class WindowsState {
     return _topInteractableWindow;
   }
 
-  get focusedIsAppsMenu() {
-    return _focusedIsAppsMenu;
+  get revealedByShellFocus() {
+    return _revealedByShellFocus;
   }
 
   get isMonitorFullscreen() {

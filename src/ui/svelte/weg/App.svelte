@@ -5,12 +5,15 @@
   import { debounce } from "lodash";
   import { shouldShowShellBar } from "libs/ui/svelte/utils/shellBarVisibility.ts";
   import Dock from "./components/Dock.svelte";
-  import { clearDockPreviewHold } from "./state/hidden.svelte.ts";
+  import { clearDockPreviewHold, dismissDockShortcutReveal, dockRevealedByShortcut } from "./state/hidden.svelte.ts";
   import { windowsState } from "./state/windows.svelte.ts";
   import { settingsState } from "./state/settings.svelte.ts";
 
   const showWidget = $derived(
-    shouldShowShellBar(windowsState.isMonitorFullscreen, windowsState.focusedIsAppsMenu),
+    shouldShowShellBar(
+      windowsState.isMonitorFullscreen,
+      windowsState.focusedIsAppsMenu || dockRevealedByShortcut.value,
+    ),
   );
   const setWidgetVisibility = debounce(async (value: boolean) => {
     if (value) {
@@ -29,11 +32,18 @@
     }
     if (settingsState.isReady) {
       setWidgetVisibility(showWidget);
-      if (showWidget && windowsState.focusedIsAppsMenu) {
+      if (showWidget && (windowsState.focusedIsAppsMenu || dockRevealedByShortcut.value)) {
         setWidgetVisibility.flush();
       }
     }
   });
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (e.key === "Escape" && dockRevealedByShortcut.value) {
+      e.preventDefault();
+      dismissDockShortcutReveal({ restoreFocus: true, immediateHide: true });
+    }
+  }
 
   onMount(() => {
     Widget.self.ready({ show: false }).then(() => {
@@ -46,4 +56,5 @@
   });
 </script>
 
+<svelte:window onkeydown={onKeyDown} />
 <Dock />

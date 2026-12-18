@@ -1,4 +1,10 @@
-import { HideMode, type UserAppWindow, WegAttentionReveal, WindowAttention } from "@seelen-ui/lib/types";
+import {
+  type FocusedApp,
+  HideMode,
+  type UserAppWindow,
+  WegAttentionReveal,
+  WindowAttention,
+} from "@seelen-ui/lib/types";
 
 export const DOCK_PREVIEW_HOLD_EVENT = "weg::preview-hold";
 
@@ -19,6 +25,7 @@ export interface DockAutohideInput {
   focusedIsAppsMenu: boolean;
   isPreviewHeld: boolean;
   isRevealedByAttention: boolean;
+  isRevealedByShortcut?: boolean;
   currentlyHidden: boolean;
 }
 
@@ -68,6 +75,7 @@ export function computeDockAutohide(input: DockAutohideInput): DockAutohideDecis
     focusedIsAppsMenu,
     isPreviewHeld,
     isRevealedByAttention,
+    isRevealedByShortcut = false,
     currentlyHidden,
   } = input;
 
@@ -94,7 +102,7 @@ export function computeDockAutohide(input: DockAutohideInput): DockAutohideDecis
       break;
   }
 
-  if (isDraggingItem || focusedIsAppsMenu) {
+  if (isDraggingItem || focusedIsAppsMenu || isRevealedByShortcut) {
     hidden = false;
     flush = true;
   }
@@ -156,5 +164,68 @@ export class DockPreviewHoldTracker {
       return true;
     }
     return false;
+  }
+}
+
+/**
+ * Tracks a shortcut-initiated dock reveal (e.g. pressing the Win key) across async `show()` /
+ * `focus()` calls so transient focus snapshots from the previously focused window do not
+ * immediately dismiss the dock, while moving focus away afterwards dismisses it automatically.
+ */
+export class DockShortcutRevealTracker {
+  private active = false;
+  private awaitingFocus = false;
+  private previousFocusedId: string | null = null;
+
+  get isActive(): boolean {
+    return this.active;
+  }
+
+  open(currentFocusedId: string | null | undefined): void {
+    this.active = true;
+    this.awaitingFocus = true;
+    this.previousFocusedId = currentFocusedId ?? null;
+  }
+
+  dismiss(): boolean {
+    const wasActive = this.active;
+    this.active = false;
+    this.awaitingFocus = false;
+    this.previousFocusedId = null;
+    return wasActive;
+  }
+
+  onFocusChanged(
+    focused: Pick<FocusedApp, "id" | "ownerId"> | null | undefined,
+    selfWindowId: string | null | undefined,
+  ): boolean {
+    if (!this.active) {
+      return false;
+    }
+
+    const isSelf = Boolean(
+      selfWindowId && focused && (focused.id === selfWindowId || focused.ownerId === selfWindowId),
+    );
+    if (isSelf) {
+      this.awaitingFocus = false;
+      return false;
+    }
+
+    if (!this.awaitingFocus) {
+      this.dismiss();
+      return true;
+    }
+
+    const nextId = focused?.id ?? null;
+    if (nextId && nextId !== this.previousFocusedId) {
+      this.dismiss();
+      return true;
+    }
+
+    return false;
+  }
+
+  onFocusGraceExpired(): void {
+    this.awaitingFocus = false;
   }
 }

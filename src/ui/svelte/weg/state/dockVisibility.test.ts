@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HideMode, WegAttentionReveal, WindowAttention } from "@seelen-ui/lib/types";
-import { computeDockAutohide, DockPreviewHoldTracker, isDockRevealedByAttention } from "./dockVisibility.ts";
+import {
+  computeDockAutohide,
+  DockPreviewHoldTracker,
+  DockShortcutRevealTracker,
+  isDockRevealedByAttention,
+} from "./dockVisibility.ts";
 
 test("isDockRevealedByAttention covers full reveal policy x attention state matrix", () => {
   const none = [{ attention: WindowAttention.None }];
@@ -86,6 +91,10 @@ test("computeDockAutohide honors preview hold, attention, Start Menu, drag, touc
     hidden: false,
     flush: true,
   });
+  assert.deepEqual(computeDockAutohide({ ...hiddenBase, isRevealedByShortcut: true }), {
+    hidden: false,
+    flush: true,
+  });
   assert.deepEqual(computeDockAutohide({ ...hiddenBase, isTouchPrimary: true }), {
     hidden: false,
     flush: true,
@@ -129,4 +138,39 @@ test("DockPreviewHoldTracker transfers ownership across docks and ignores stale 
   assert.equal(tracker.isHeldBy(dockA), true);
   tracker.clearFor(dockA);
   assert.equal(tracker.isHeldBy(dockA), false);
+});
+
+test("DockShortcutRevealTracker handles focus handshake, owned menus, focus loss, and grace timeout", () => {
+  const tracker = new DockShortcutRevealTracker();
+  const selfWin = "dock_1";
+
+  tracker.open("app_prev");
+  assert.equal(tracker.isActive, true);
+
+  // Stale focus snapshot of the previous window while `focus()` is in flight does not dismiss
+  assert.equal(tracker.onFocusChanged({ id: "app_prev", ownerId: "0_0_0" }, selfWin), false);
+  assert.equal(tracker.isActive, true);
+
+  // Dock itself gains focus -> handshake completes
+  assert.equal(tracker.onFocusChanged({ id: selfWin, ownerId: "0_0_0" }, selfWin), false);
+  assert.equal(tracker.isActive, true);
+
+  // Context menu owned by the dock keeps reveal active
+  assert.equal(tracker.onFocusChanged({ id: "menu_1", ownerId: selfWin }, selfWin), false);
+  assert.equal(tracker.isActive, true);
+
+  // Clicking back into the previous window dismisses the dock reveal
+  assert.equal(tracker.onFocusChanged({ id: "app_prev", ownerId: "0_0_0" }, selfWin), true);
+  assert.equal(tracker.isActive, false);
+
+  // Jumping to a brand-new window even before dock focus lands dismisses immediately
+  tracker.open("app_prev");
+  assert.equal(tracker.onFocusChanged({ id: "app_other", ownerId: "0_0_0" }, selfWin), true);
+  assert.equal(tracker.isActive, false);
+
+  // If focus could not be stolen within the grace period, subsequent focus changes still dismiss
+  tracker.open("app_prev");
+  tracker.onFocusGraceExpired();
+  assert.equal(tracker.onFocusChanged({ id: "app_prev", ownerId: "0_0_0" }, selfWin), true);
+  assert.equal(tracker.isActive, false);
 });

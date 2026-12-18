@@ -1,4 +1,5 @@
-import { Widget } from "@seelen-ui/lib";
+import { invoke, SeelenCommand, SeelenEvent, subscribe, Widget } from "@seelen-ui/lib";
+import { ZOrder } from "@seelen-ui/lib/types";
 import { listen } from "@tauri-apps/api/event";
 import { declareDocumentAsLayeredHitbox, type LayeredHitboxSyncHandle } from "libs/ui/react/utils/layered.ts";
 import { isTouchPrimary } from "libs/ui/svelte/utils";
@@ -8,15 +9,19 @@ import {
   DOCK_PREVIEW_HOLD_EVENT,
   type DockPreviewHoldPayload,
   DockPreviewHoldTracker,
+  DockShortcutRevealTracker,
   isDockRevealedByAttention,
 } from "./dockVisibility.ts";
-import { mousePos, virtualDesktops } from "./getters.svelte.ts";
+import { focused, mousePos, selfWinId, virtualDesktops } from "./getters.svelte.ts";
 import { settingsState } from "./settings.svelte.ts";
 import { systemState } from "./system.svelte.ts";
 import { windowsState } from "./windows.svelte.ts";
 
+const SHORTCUT_FOCUS_GRACE_MS = 350;
+
 const selfLabel = Widget.self.window.label;
 const previewHoldTracker = new DockPreviewHoldTracker();
+const shortcutRevealTracker = new DockShortcutRevealTracker();
 
 const isSwitchingWorkspace = $derived(virtualDesktops.value.switching);
 
@@ -29,6 +34,92 @@ let _hiddenByAutohide = $state(false);
 let _isDraggingItem = $state(false);
 let _isPointerOverDock = $state(false);
 let _isPreviewHeld = $state(false);
+let _revealedByShortcut = $state(false);
+let _flushNextHide = false;
+let _shortcutRevealOpSeq = 0;
+let _focusGraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearFocusGraceTimer(): void {
+  if (_focusGraceTimer !== null) {
+    clearTimeout(_focusGraceTimer);
+    _focusGraceTimer = null;
+  }
+}
+
+function openShortcutReveal(): void {
+  const opSeq = ++_shortcutRevealOpSeq;
+  clearFocusGraceTimer();
+  shortcutRevealTracker.open(focused.value?.id);
+  _flushNextHide = false;
+  _revealedByShortcut = true;
+
+  _focusGraceTimer = setTimeout(() => {
+    if (opSeq === _shortcutRevealOpSeq) {
+      shortcutRevealTracker.onFocusGraceExpired();
+    }
+  }, SHORTCUT_FOCUS_GRACE_MS);
+
+  void (async () => {
+    let madeFocusable = false;
+    try {
+      await Widget.self.show();
+      if (opSeq !== _shortcutRevealOpSeq || !_revealedByShortcut) return;
+      await invoke(SeelenCommand.SetSelfZOrder, { zOrder: ZOrder.TopMost }).catch(() => {});
+      if (opSeq !== _shortcutRevealOpSeq || !_revealedByShortcut) return;
+      await Widget.self.window.setFocusable(true).catch(() => {});
+      madeFocusable = true;
+      if (opSeq !== _shortcutRevealOpSeq || !_revealedByShortcut) {
+        await Widget.self.window.setFocusable(false).catch(() => {});
+        return;
+      }
+      await Widget.self.focus();
+    } catch (err) {
+      if (madeFocusable && (opSeq !== _shortcutRevealOpSeq || !_revealedByShortcut)) {
+        await Widget.self.window.setFocusable(false).catch(() => {});
+      }
+      console.error("Failed to reveal dock via shortcut:", err);
+    }
+  })();
+}
+
+export function dismissDockShortcutReveal(options?: {
+  restoreFocus?: boolean;
+  immediateHide?: boolean;
+}): void {
+  ++_shortcutRevealOpSeq;
+  clearFocusGraceTimer();
+  const wasActive = shortcutRevealTracker.dismiss();
+  _revealedByShortcut = false;
+  if (options?.immediateHide) {
+    _flushNextHide = true;
+  }
+  void Widget.self.window.setFocusable(false).catch(() => {});
+  if (options?.restoreFocus && (wasActive || windowsState.isThisWebviewFocused)) {
+    void invoke(SeelenCommand.WegRestorePreviousFocus).catch(() => {});
+  }
+}
+
+Widget.self.onTrigger((payload) => {
+  const action = payload.customArgs?.action;
+  if (action === "hide") {
+    dismissDockShortcutReveal({ restoreFocus: false, immediateHide: true });
+    return;
+  }
+  if (_revealedByShortcut) {
+    dismissDockShortcutReveal({ restoreFocus: true, immediateHide: true });
+    return;
+  }
+  openShortcutReveal();
+});
+
+subscribe(SeelenEvent.GlobalFocusChanged, (e) => {
+  if (shortcutRevealTracker.onFocusChanged(e.payload, selfWinId.value)) {
+    ++_shortcutRevealOpSeq;
+    clearFocusGraceTimer();
+    _revealedByShortcut = false;
+    void Widget.self.window.setFocusable(false).catch(() => {});
+  }
+});
 
 listen<DockPreviewHoldPayload>(DOCK_PREVIEW_HOLD_EVENT, ({ payload }) => {
   if (previewHoldTracker.apply(payload)) {
@@ -39,6 +130,12 @@ listen<DockPreviewHoldPayload>(DOCK_PREVIEW_HOLD_EVENT, ({ payload }) => {
 export const dockShouldBeHidden = {
   get value() {
     return _hiddenByAutohide;
+  },
+};
+
+export const dockRevealedByShortcut = {
+  get value() {
+    return _revealedByShortcut;
   },
 };
 
@@ -148,18 +245,28 @@ $effect.root(() => {
       focusedIsAppsMenu: windowsState.focusedIsAppsMenu,
       isPreviewHeld: _isPreviewHeld,
       isRevealedByAttention,
+      isRevealedByShortcut: _revealedByShortcut,
       currentlyHidden: _hiddenByAutohide,
     });
 
     if (hidden === _hiddenByAutohide) {
+      if (_flushNextHide && !hidden && (isMouseOverEdge || _isPointerOverDock || _revealedByShortcut)) {
+        _flushNextHide = false;
+      }
       return;
     }
 
     if (hidden) {
-      timeout = setTimeout(() => {
+      if (_flushNextHide) {
+        _flushNextHide = false;
         _hiddenByAutohide = true;
-      }, delayToHide);
+      } else {
+        timeout = setTimeout(() => {
+          _hiddenByAutohide = true;
+        }, delayToHide);
+      }
     } else {
+      _flushNextHide = false;
       if (flush) {
         _hiddenByAutohide = false;
       } else {

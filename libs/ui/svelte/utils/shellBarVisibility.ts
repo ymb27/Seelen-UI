@@ -54,6 +54,24 @@ export function isStartMenuFocused(
   );
 }
 
+/** The Win shortcut focuses the Dock on just one monitor, without opening Start. */
+export function isDockFocusedOnMonitor(
+  focused: Pick<FocusedApp, "id" | "ownerId"> | null | undefined,
+  widgetStatuses: readonly Pick<WidgetDebugInfo, "widgetId" | "monitorId" | "webviewWindowId">[],
+  monitorId: string | null | undefined,
+): boolean {
+  if (!focused || !monitorId) return false;
+
+  return widgetStatuses.some(
+    (w) =>
+      w.widgetId === "@seelen/weg" &&
+      w.monitorId === monitorId &&
+      Boolean(w.webviewWindowId) &&
+      w.webviewWindowId !== NULL_WINDOW_ID &&
+      (w.webviewWindowId === focused.id || w.webviewWindowId === focused.ownerId),
+  );
+}
+
 /**
  * Returns true when focus is absent or on the Windows desktop host (`Progman` / `WorkerW`) rather
  * than a user application window.
@@ -207,10 +225,7 @@ export function isMonitorFullscreen(
   return Boolean(monitorId && focused?.isFullscreened && focused.monitor === monitorId);
 }
 
-/**
- * Shell bars (toolbar, dock) hide while a fullscreen app occupies the monitor, unless the Start
- * Menu is currently focused (e.g. after pressing the Win key).
- */
-export function shouldShowShellBar(isFullscreen: boolean, startMenuFocused: boolean): boolean {
-  return !isFullscreen || startMenuFocused;
+/** A shell reveal temporarily overrides fullscreen hiding. */
+export function shouldShowShellBar(isFullscreen: boolean, revealRequested: boolean): boolean {
+  return !isFullscreen || revealRequested;
 }
