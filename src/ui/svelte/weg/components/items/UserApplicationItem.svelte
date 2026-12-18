@@ -33,13 +33,14 @@
 
   const settings = $derived(settingsState.value as any);
 
-  const badge = $derived(getBadge(windows));
+  const trayIcons = $derived(getMatchingTrayIcons(item, trayState.icons));
+  const badge = $derived(getBadge(windows, trayIcons));
 
   const itemLabel = $derived(
     settings?.showWindowTitle && windows.length ? windows[0]!.title : null,
   );
   const isFocused = $derived(windows.some((w) => w.id === focused.value?.id));
-  const isRunning = $derived(windows.length > 0 || getMatchingTrayIcons(item, trayState.icons).length > 0);
+  const isRunning = $derived(windows.length > 0 || trayIcons.length > 0);
   const isFlashing = $derived(windows.some((w) => w.attention === WindowAttention.Flashing));
   const needsAttention = $derived(
     isFlashing || windows.some((w) => w.attention === WindowAttention.Highlighted),

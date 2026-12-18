@@ -1,5 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { BadgeGlyph, type UserAppWindow } from "@seelen-ui/lib/types";
+import { BadgeGlyph, type SysTrayIcon, type UserAppWindow } from "@seelen-ui/lib/types";
 import type { IconName } from "libs/ui/icons";
 
 function getGlyphIconName(glyph: BadgeGlyph) {
@@ -41,6 +41,7 @@ type Badge =
 
 export function getBadge(
   windows: readonly Pick<UserAppWindow, "badgeValue" | "badgeIconPath" | "badgeUpdatedAt">[],
+  trayIcons: readonly Pick<SysTrayIcon, "isBlinking">[] = [],
 ): Badge | null {
   const badgeValue = windows.find((w) => w.badgeValue)?.badgeValue;
   if (badgeValue) {
@@ -67,5 +68,6 @@ export function getBadge(
     };
   }
 
-  return null;
+  // A tray-only app can request attention without reporting an unread count.
+  return trayIcons.some((icon) => icon.isBlinking) ? { type: "icon", name: "IoNotifications" } : null;
 }

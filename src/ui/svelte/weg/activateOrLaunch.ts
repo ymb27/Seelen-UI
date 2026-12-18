@@ -6,9 +6,9 @@ type TrayIcon = Pick<
   "sessionId" | "executablePath" | "isVisible" | "windowHandle" | "uid" | "callbackMessage"
 >;
 
-export function getMatchingTrayIcons(
+export function getMatchingTrayIcons<T extends TrayIcon>(
   item: Pick<AppOrFileWegItem, "path" | "relaunch">,
-  icons: readonly TrayIcon[],
+  icons: readonly T[],
 ) {
   const path = item.path.toLowerCase();
   const command = item.relaunch?.command.toLowerCase();

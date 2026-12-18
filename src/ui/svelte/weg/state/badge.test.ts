@@ -21,3 +21,21 @@ test("preserves app-provided status glyphs", () => {
     { type: "icon", name: "IoMail" },
   );
 });
+
+test("shows a bell while a tray-only app blinks and clears it when the blink ends", () => {
+  const idle = { isBlinking: false };
+  const blinking = { isBlinking: true };
+  assert.deepEqual(getBadge([], [idle, blinking]), { type: "icon", name: "IoNotifications" });
+  assert.equal(getBadge([], [idle]), null);
+  assert.equal(getBadge([], []), null);
+});
+
+test("a tray blink fills an empty badge without replacing the app's count or glyph", () => {
+  const tray = [{ isBlinking: true }];
+  assert.deepEqual(getBadge([windowWithoutBadge], tray), { type: "icon", name: "IoNotifications" });
+  assert.deepEqual(getBadge([{ ...windowWithoutBadge, badgeValue: 7 }], tray), { type: "count", count: 7 });
+  assert.deepEqual(
+    getBadge([{ ...windowWithoutBadge, badgeValue: BadgeGlyph.NewMessage }], tray),
+    { type: "icon", name: "IoMail" },
+  );
+});
