@@ -65,32 +65,34 @@ fn open_webview2_download() -> Result<()> {
 /// Try creating a webview window, tauri for some reason could panic stopping the setup hook and for some reason
 /// the panic hook is not catching this so this implementation is a workaround for that.
 pub async fn check_for_webview_optimal_state() -> bool {
+    // The first WebView2 environment of a cold profile can take several seconds to be created.
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     log::info!("Testing webview optimal state...");
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<()>>();
 
     std::thread::spawn(move || {
-        let outcome = (|| -> Result<()> {
-            let label =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("@seelen/integrity");
-            let window = tauri::WebviewWindowBuilder::new(
-                get_app_handle(),
-                &label,
-                tauri::WebviewUrl::App("vanilla/integrity/index.html".into()),
-            )
-            .visible(false)
-            .build()?;
-
-            let handle_check = crate::widgets::webview::native_window(&window);
-            let destroy_res = window.destroy();
-            handle_check?;
-            destroy_res?;
-            Ok(())
-        })();
-        let _ = tx.send(outcome);
+        let _ = tx.send(create_probe_window());
     });
 
-    await_webview_check(rx, std::time::Duration::from_secs(3)).await
+    await_webview_check(rx, TIMEOUT).await
+}
+
+fn create_probe_window() -> Result<()> {
+    let label = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("@seelen/integrity");
+    let window = tauri::WebviewWindowBuilder::new(
+        get_app_handle(),
+        &label,
+        tauri::WebviewUrl::App("vanilla/integrity/index.html".into()),
+    )
+    .visible(false)
+    .build()?;
+
+    let handle_check = crate::widgets::webview::native_window(&window);
+    let destroy_res = window.destroy();
+    handle_check?;
+    destroy_res?;
+    Ok(())
 }
 
 async fn await_webview_check(
@@ -106,12 +108,13 @@ async fn await_webview_check(
             log::error!("Webview optimal state check failed: {err}");
             false
         }
+        // the sender was dropped: the probe thread panicked or aborted
         Ok(Err(_)) => {
-            log::error!("Webview optimal state check aborted before reporting a result.");
+            log::error!("Webview optimal state check panicked.");
             false
         }
         Err(_) => {
-            log::error!("Webview optimal state check timed out.");
+            log::error!("Webview optimal state check timed out after {timeout:?}.");
             false
         }
     }

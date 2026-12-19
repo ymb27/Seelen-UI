@@ -4,8 +4,8 @@ pub use slu_ipc::commands::WegCli;
 use slu_ipc::commands::WegCommand;
 
 use seelen_core::{
-    resource::WidgetId,
-    state::{WegItem, WegItemData, WidgetTriggerPayload},
+    resource::{WidgetId, WidgetTriggerPayload},
+    state::{WegItem, WegItemData},
     system_state::{MonitorId, UserAppWindow, WindowHandle, WindowIdentity},
 };
 use tauri::Manager;

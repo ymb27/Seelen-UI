@@ -8,7 +8,7 @@ use std::{
 };
 
 use seelen_core::{
-    state::{TriggerSource, WidgetTriggerPayload},
+    resource::{TriggerSource, WidgetTriggerPayload},
     system_state::WindowHandle,
 };
 use tokio::sync::oneshot;

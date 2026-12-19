@@ -20,10 +20,9 @@ use std::{
 use seelen_core::{
     Rect,
     handlers::SeelenEvent,
-    resource::{ResourceId, WidgetId},
-    state::{
-        Alignment, WidgetDebugInfo, WidgetInstanceMode, WidgetStatus, WidgetTriggerPayload,
-        context_menu::ContextMenu, dialog::Dialog,
+    resource::{
+        Alignment, ResourceId, WidgetDebugInfo, WidgetId, WidgetInstanceMode, WidgetStatus,
+        WidgetTriggerPayload, context_menu::ContextMenu, dialog::Dialog,
     },
     system_state::{AppBarEdge, MonitorId, WindowHandle, WindowIdentity, ZOrder},
 };
@@ -1002,7 +1001,7 @@ mod tests {
         utils::lock_free::TracedMutex,
         widgets::lifecycle::{PodLifecycleArbiter, allocate_pod_generation},
     };
-    use seelen_core::{resource::WidgetId, state::TriggerSource};
+    use seelen_core::resource::{TriggerSource, WidgetId};
 
     #[test]
     fn early_ready_handoff_runs_atomically_under_single_traced_mutex_lock() {

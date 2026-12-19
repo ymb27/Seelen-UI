@@ -15,8 +15,7 @@ use std::{
 use base64::Engine;
 use seelen_core::{
     Rect,
-    resource::WidgetId,
-    state::{Widget, WidgetLoader, WidgetPreset},
+    resource::{Widget, WidgetId, WidgetLoader, WidgetPreset},
     system_state::{AppBarEdge, MonitorId, WindowHandle},
 };
 

@@ -5,7 +5,7 @@ use std::{
 };
 
 use seelen_core::{
-    state::{Widget, WidgetInstanceMode, WidgetStatus},
+    resource::{Widget, WidgetInstanceMode, WidgetStatus},
     system_state::WindowHandle,
 };
 use tauri::{Emitter, Listener};
@@ -32,6 +32,9 @@ use crate::{
 const LIVENESS_PROVE_INTERVAL_VISIBLE: Duration = Duration::from_secs(5);
 const LIVENESS_PROVE_INTERVAL_HIDDEN: Duration = Duration::from_secs(30);
 const LIVENESS_PROVE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+// A webview still on its first mount (cold WebView2 profile, slow devices) does not answer
+// pings yet; reloading it would only restart the mount. Missed pings are ignored meanwhile.
+const LIVENESS_MOUNT_GRACE_PERIOD: Duration = Duration::from_secs(60);
 // Grace period after session resume so liveness probes wait for session-resume reloads.
 const LIVENESS_RELOAD_GRACE_PERIOD: Duration = Duration::from_secs(10);
 // Hidden widgets may remain loaded for quick reopening. Periodically reclaim
@@ -683,6 +686,7 @@ impl WidgetPod {
             let app = get_app_handle();
             let mut was_suspended = false;
             let mut hidden_elapsed = Duration::ZERO;
+            let mount_deadline = tokio::time::Instant::now() + LIVENESS_MOUNT_GRACE_PERIOD;
 
             loop {
                 // Poll visibility every 5s via the cached HWND (direct Win32 bit check, never
@@ -742,6 +746,12 @@ impl WidgetPod {
                     }
                     _ = tokio::time::sleep(LIVENESS_PROVE_WAIT_TIMEOUT) => {
                         pong_slot.disarm(ping_id);
+                        if tokio::time::Instant::now() < mount_deadline
+                            && is_mounting(&label, pod_generation)
+                        {
+                            log::debug!("Liveness ping missed during the initial mount of {label}");
+                            continue;
+                        }
                         WIDGET_MANAGER.report_liveness_timeout(&label, pod_generation, &data_dir);
                     }
                 }
@@ -812,4 +822,16 @@ pub fn build_webview_for_claim(claim: &StartClaim) -> crate::error::Result<Widge
     }
 
     Ok(window)
+}
+
+fn is_mounting(label: &WidgetWebviewLabel, pod_generation: u64) -> bool {
+    WIDGET_MANAGER
+        .deployments
+        .get(&label.widget_id, |deploy| {
+            deploy.pods.get(label, |pod| {
+                pod.generation == pod_generation && pod.status() == &WidgetStatus::Mounting
+            })
+        })
+        .flatten()
+        .unwrap_or(false)
 }

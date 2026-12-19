@@ -9,8 +9,7 @@ use std::{
 };
 
 use seelen_core::{
-    resource::WidgetId,
-    state::{WidgetLoader, WidgetStatus},
+    resource::{WidgetId, WidgetLoader, WidgetStatus},
     system_state::{PowerMode, WindowHandle},
 };
 use tauri::Manager;
